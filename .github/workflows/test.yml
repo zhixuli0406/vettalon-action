@@ -16,13 +16,47 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: shellcheck
-        run: shellcheck scripts/*.sh
+        shell: bash
+        run: |
+          scratch="$(mktemp -d "${RUNNER_TEMP%/}/vettalon-shellcheck.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          ruby -ryaml - "$scratch" <<'RUBY'
+          steps = YAML.safe_load(File.read("action.yml")).fetch("runs").fetch("steps")
+          steps.each_with_index do |step, index|
+            next unless step["shell"] == "bash"
+
+            File.write(File.join(ARGV.fetch(0), "action-step-#{index + 1}.sh"), step.fetch("run"))
+          end
+          RUBY
+          shellcheck scripts/*.sh
+          shellcheck --shell=bash "$scratch"/*.sh
       - name: Python syntax
-        run: python3 -m py_compile scripts/rebase-sarif.py
+        run: python3 -m py_compile scripts/*.py test/*.py test/fixture/*.py
+      - name: Unit tests
+        run: python3 -m unittest discover -s test -v
+      - name: Reject invalid toolchain inputs
+        id: invalid_toolchain
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: toolchain
+          upload-sarif: 'yes'
+      - name: Check preflight rejection outputs
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.invalid_toolchain.outcome }}
+          EXIT_CODE: ${{ steps.invalid_toolchain.outputs.exit-code }}
+          SARIF_FILE: ${{ steps.invalid_toolchain.outputs.sarif-file }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$EXIT_CODE" = 2
+          test -z "$SARIF_FILE"
 
   self-test:
     name: Self-test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: '4'
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # No CLI release exists yet, so the action builds vettalon from source.
+      # The scan regression also exercises the CLI source install path.
       # Cache cargo downloads and the build directory, keyed on the upstream
       # commit, so repeat runs do not recompile everything.
       - name: Resolve upstream vettalon commit
@@ -114,6 +148,70 @@ jobs:
             exit 1
           fi
           test -s vettalon-gate.sarif || { echo "::error::SARIF was not written before the failure"; exit 1; }
+
+      - name: Run toolchain audit (report only)
+        id: toolchain_report
+        uses: ./
+        with:
+          mode: toolchain
+          version: v0.10.0
+          path: test/toolchain-fixture
+          fail-on: none
+          sarif-file: vettalon-toolchain-report.sarif
+          upload-sarif: 'false'
+
+      - name: Run toolchain audit (default threshold)
+        id: toolchain_gate
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: toolchain
+          version: v0.10.0
+          path: test/toolchain-fixture
+          sarif-file: vettalon-toolchain-gate.sarif
+          upload-sarif: 'false'
+
+      - name: Check toolchain exit codes and SARIF
+        shell: bash
+        env:
+          REPORT_CODE: ${{ steps.toolchain_report.outputs.exit-code }}
+          REPORT_SARIF: ${{ steps.toolchain_report.outputs.sarif-file }}
+          GATE_OUTCOME: ${{ steps.toolchain_gate.outcome }}
+          GATE_CODE: ${{ steps.toolchain_gate.outputs.exit-code }}
+          GATE_SARIF: ${{ steps.toolchain_gate.outputs.sarif-file }}
+        run: |
+          echo "toolchain report exit-code=$REPORT_CODE, gate outcome=$GATE_OUTCOME exit-code=$GATE_CODE"
+          test "$REPORT_CODE" = 0
+          test "$GATE_OUTCOME" = failure
+          test "$GATE_CODE" = 1
+          test -s "$REPORT_SARIF"
+          test -s "$GATE_SARIF"
+          python3 - "$REPORT_SARIF" "$GATE_SARIF" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          expected = {
+              "ST001": "test/toolchain-fixture/.vscode/tasks.json",
+              "ST002": "test/toolchain-fixture/.claude/settings.json",
+              "ST005": "test/toolchain-fixture/AGENTS.md",
+          }
+          for path in sys.argv[1:]:
+              report = json.loads(Path(path).read_text(encoding="utf-8"))
+              assert report["version"] == "2.1.0"
+              run, = report["runs"]
+              properties = run["invocations"][0]["properties"]
+              assert properties["complete"] is True and properties["rules_version"] == "tc-rules-4"
+              found = {}
+              for result in run["results"]:
+                  for location in result.get("locations", []):
+                      uri = location["physicalLocation"]["artifactLocation"]["uri"]
+                      assert uri.startswith("test/toolchain-fixture/"), uri
+                      found.setdefault(result["ruleId"], set()).add(uri)
+              for rule, uri in expected.items():
+                  assert found.get(rule) == {uri}, (rule, found)
+              print(path, sorted(found))
+          PY
 
   windows-refused:
     name: Refuses Windows clearly
