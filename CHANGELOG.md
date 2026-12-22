@@ -6,6 +6,14 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
+### Added
+
+- `mode: toolchain` audits AI agent settings with Vettalon CLI v0.10.0+ and its `tc-rules-4` rules, with inputs for scope, agent, and incomplete audit handling.
+- Toolchain reports use repository-relative SARIF URIs and the default `vettalon-toolchain` code scanning category. Valid reports upload before the audit exit status is propagated.
+- Unit tests for mode validation, exit codes, and SARIF handling, plus toolchain self-tests on Linux and macOS.
+
 ### Changed
 
 - README opens with the new Vettalon Action banner (Dudu C1 identity: the V
@@ -13,6 +21,10 @@ follow [Semantic Versioning](https://semver.org/).
   `docs/assets/brand/vettalon-action-readme-banner.png`. The Marketplace
   badge stays `shield` / `blue`: GitHub's fixed color set has no teal, and
   blue is the closest allowed hue.
+
+### Security
+
+- Reject conflicting mode inputs before installation and require local SARIF output for audits that include runner home settings.
 
 ## [1.0.0] - 2026-10-15
 

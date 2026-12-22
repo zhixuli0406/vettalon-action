@@ -1,5 +1,5 @@
 name: Vettalon security scan
-description: Scan a repository with the open-source Vettalon CLI (semgrep + gitleaks) and upload SARIF to GitHub code scanning.
+description: Scan code and audit AI agent settings with Vettalon, then upload SARIF to GitHub code scanning.
 author: Dudu Technology Ltd.
 
 # Marketplace badge. GitHub only allows Feather icon names and a fixed color
@@ -12,8 +12,24 @@ branding:
   color: blue
 
 inputs:
+  mode:
+    description: Run a repository scan (scan) or an AI agent control-plane audit (toolchain).
+    required: false
+    default: 'scan'
+  toolchain-scope:
+    description: Toolchain audit scope (project, user, or all). User and all require upload-sarif to be false.
+    required: false
+    default: 'project'
+  toolchain-agent:
+    description: Toolchain agent to audit (all, claude, codex, cursor, windsurf, vscode, gemini, or shared).
+    required: false
+    default: 'all'
+  allow-incomplete:
+    description: Allow an incomplete toolchain audit to exit according to fail-on alone.
+    required: false
+    default: 'false'
   version:
-    description: Vettalon CLI version to install, "latest" or a release tag such as v0.1.0.
+    description: Vettalon CLI version to install, "latest" or a release tag such as v0.10.0.
     required: false
     default: latest
   path:
@@ -62,8 +78,8 @@ outputs:
     description: Path of the SARIF report (empty when the scan produced none).
     value: ${{ steps.scan.outputs.sarif-file }}
   exit-code:
-    description: Exit code of vettalon scan. 0 = passed, 1 = fail-on or a gate was hit, 2 = the scan could not run.
-    value: ${{ steps.scan.outputs.exit-code }}
+    description: Exit code of the Vettalon run. 0 = passed, 1 = fail-on or a gate was hit, 2 = execution error or incomplete audit.
+    value: ${{ steps.scan.outputs.exit-code || steps.preflight.outputs.exit-code }}
 
 runs:
   using: composite
@@ -78,8 +94,24 @@ runs:
           exit 1
         fi
 
+    - name: Validate mode inputs
+      id: preflight
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_TOOLCHAIN_SCOPE: ${{ inputs.toolchain-scope }}
+        INPUT_TOOLCHAIN_AGENT: ${{ inputs.toolchain-agent }}
+        INPUT_ALLOW_INCOMPLETE: ${{ inputs.allow-incomplete }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_GATES: ${{ inputs.gates }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-toolchain.sh" --validate
+
     - name: Install semgrep and gitleaks
-      if: inputs.install-scanners == 'true'
+      if: inputs.mode == 'scan' && inputs.install-scanners == 'true'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/install-scanners.sh"
 
@@ -90,10 +122,15 @@ runs:
         VETTALON_INSTALL_METHOD: ${{ inputs.install-method }}
       run: bash "$GITHUB_ACTION_PATH/scripts/install-vettalon.sh"
 
-    - name: Run vettalon scan
+    - name: Run Vettalon
       id: scan
       shell: bash
       env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_TOOLCHAIN_SCOPE: ${{ inputs.toolchain-scope }}
+        INPUT_TOOLCHAIN_AGENT: ${{ inputs.toolchain-agent }}
+        INPUT_ALLOW_INCOMPLETE: ${{ inputs.allow-incomplete }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
         INPUT_PATH: ${{ inputs.path }}
         INPUT_PROFILE: ${{ inputs.profile }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
@@ -102,6 +139,9 @@ runs:
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
         set -uo pipefail
+        if [[ "$INPUT_MODE" == toolchain ]]; then
+          exec bash "$GITHUB_ACTION_PATH/scripts/run-toolchain.sh"
+        fi
         if [[ "$INPUT_SARIF_FILE" == *$'\n'* || -z "$INPUT_SARIF_FILE" ]]; then
           echo "::error::sarif-file must be a non-empty single-line path"
           echo "exit-code=2" >> "$GITHUB_OUTPUT"
@@ -149,7 +189,7 @@ runs:
       uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ steps.scan.outputs.sarif-file }}
-        category: ${{ inputs.category }}
+        category: ${{ inputs.category || (inputs.mode == 'toolchain' && 'vettalon-toolchain' || '') }}
 
     - name: Report scan result
       if: always() && steps.scan.outputs.exit-code != '' && steps.scan.outputs.exit-code != '0'
