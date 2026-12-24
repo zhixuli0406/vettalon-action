@@ -14,7 +14,9 @@ jobs:
     name: Lint scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: shellcheck
         shell: bash
         run: |
@@ -62,7 +64,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The scan regression also exercises the CLI source install path.
       # Cache cargo downloads and the build directory, keyed on the upstream
@@ -76,7 +80,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Cache cargo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -143,10 +147,7 @@ jobs:
         run: |
           echo "outcome=$OUTCOME exit-code=$EXIT_CODE"
           test "$OUTCOME" = "failure" || { echo "::error::expected the gate step to fail"; exit 1; }
-          if [[ -n "$EXIT_CODE" && "$EXIT_CODE" != "1" ]]; then
-            echo "::error::expected exit-code 1, got '$EXIT_CODE'"
-            exit 1
-          fi
+          test "$EXIT_CODE" = 1
           test -s vettalon-gate.sarif || { echo "::error::SARIF was not written before the failure"; exit 1; }
 
       - name: Run toolchain audit (report only)
@@ -217,7 +218,9 @@ jobs:
     name: Refuses Windows clearly
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run action on Windows
         id: win
         continue-on-error: true
@@ -228,4 +231,113 @@ jobs:
         shell: bash
         env:
           OUTCOME: ${{ steps.win.outcome }}
-        run: test "$OUTCOME" = "failure"
+          EXIT_CODE: ${{ steps.win.outputs.exit-code }}
+          EXIT_REASON: ${{ steps.win.outputs.exit-reason }}
+          RAW_EXIT_CODE: ${{ steps.win.outputs.raw-exit-code }}
+          SARIF_FILE: ${{ steps.win.outputs.sarif-file }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$EXIT_CODE" = 2
+          test "$EXIT_REASON" = unsupported-os
+          test -z "$RAW_EXIT_CODE"
+          test -z "$SARIF_FILE"
+
+  offline-modes:
+    name: Published CLI offline modes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check dependencies
+        id: deps
+        uses: ./
+        with:
+          mode: deps-check
+          version: v0.12.0
+          path: test/deps-fixture
+          sarif-file: deps.sarif
+          upload-sarif: 'false'
+      - name: Evaluate audit evidence
+        id: verification
+        uses: ./
+        with:
+          mode: verification-gate
+          version: v0.12.0
+          verification-report: test/verification-fixture/pass.json
+          sarif-file: verification.sarif
+          upload-sarif: 'false'
+      - name: Reject incomplete evidence
+        id: incomplete
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: verification-gate
+          version: v0.12.0
+          verification-report: test/verification-fixture/incomplete.json
+          sarif-file: incomplete.sarif
+          upload-sarif: 'false'
+      - name: Check offline mode outputs
+        shell: bash
+        env:
+          DEPS_CODE: ${{ steps.deps.outputs.exit-code }}
+          DEPS_RAW: ${{ steps.deps.outputs.raw-exit-code }}
+          DEPS_SARIF: ${{ steps.deps.outputs.sarif-file }}
+          VERIFICATION_CODE: ${{ steps.verification.outputs.exit-code }}
+          VERIFICATION_RAW: ${{ steps.verification.outputs.raw-exit-code }}
+          VERIFICATION_SARIF: ${{ steps.verification.outputs.sarif-file }}
+          VERIFICATION_SHA: ${{ steps.verification.outputs.tested-sha }}
+          VERIFICATION_TOTAL: ${{ steps.verification.outputs.verification-total-active }}
+          INCOMPLETE_OUTCOME: ${{ steps.incomplete.outcome }}
+          INCOMPLETE_CODE: ${{ steps.incomplete.outputs.exit-code }}
+          INCOMPLETE_RAW: ${{ steps.incomplete.outputs.raw-exit-code }}
+          INCOMPLETE_SARIF: ${{ steps.incomplete.outputs.sarif-file }}
+        run: |
+          test "$DEPS_CODE" = 0
+          test "$DEPS_RAW" = 0
+          test -s "$DEPS_SARIF"
+          test "$VERIFICATION_CODE" = 0
+          test "$VERIFICATION_RAW" = 0
+          test -s "$VERIFICATION_SARIF"
+          test "$VERIFICATION_SHA" = "$(git rev-parse HEAD)"
+          test "$VERIFICATION_TOTAL" = 0
+          test "$INCOMPLETE_OUTCOME" = failure
+          test "$INCOMPLETE_CODE" = 2
+          test "$INCOMPLETE_RAW" = 2
+          test -s "$INCOMPLETE_SARIF"
+
+  trusted-upload:
+    name: Upload SARIF before reporting a block
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Upload a blocking verification gate
+        id: verification
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: verification-gate
+          version: v0.12.0
+          verification-report: test/verification-fixture/block.json
+          verification-allow-maintainer-confirmed: 'true'
+          category: vettalon-action-upload-test
+      - name: Check upload did not replace the blocking result
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.verification.outcome }}
+          EXIT_CODE: ${{ steps.verification.outputs.exit-code }}
+          EXIT_REASON: ${{ steps.verification.outputs.exit-reason }}
+          RAW_EXIT_CODE: ${{ steps.verification.outputs.raw-exit-code }}
+          SARIF_FILE: ${{ steps.verification.outputs.sarif-file }}
+        run: |
+          test "$OUTCOME" = failure
+          test "$EXIT_CODE" = 1
+          test "$EXIT_REASON" = threshold-blocked
+          test "$RAW_EXIT_CODE" = 1
+          test -s "$SARIF_FILE"
