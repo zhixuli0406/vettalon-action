@@ -1,5 +1,5 @@
 name: Vettalon security scan
-description: Scan code and audit AI agent settings with Vettalon, then upload SARIF to GitHub code scanning.
+description: Scan source, audit agent settings, check dependencies, or evaluate verification evidence with Vettalon.
 author: Dudu Technology Ltd.
 
 # Marketplace badge. GitHub only allows Feather icon names and a fixed color
@@ -13,7 +13,7 @@ branding:
 
 inputs:
   mode:
-    description: Run a repository scan (scan) or an AI agent control-plane audit (toolchain).
+    description: Select scan, toolchain, deps-check, or verification-gate.
     required: false
     default: 'scan'
   toolchain-scope:
@@ -41,9 +41,45 @@ inputs:
     required: false
     default: quick
   fail-on:
-    description: Fail the job when a finding is at or above this severity (critical, high, medium, low, info) or "none". Leave empty to use the CLI default (high, or none when gates are set).
+    description: Severity threshold, or none. An omitted value preserves repository policy or uses the mode default.
     required: false
-    default: high
+    default: '__vettalon_unset__'
+  policy:
+    description: Path to a versioned vettalon.policy.toml file inside the workspace.
+    required: false
+    default: ''
+  org-policy:
+    description: Reserved organization policy path. Setting it requires organization signature verification.
+    required: false
+    default: ''
+  org-policy-pubkey:
+    description: Reserved organization policy PEM public key path.
+    required: false
+    default: ''
+  verification-report:
+    description: Saved audit JSON to evaluate. Required in verification-gate mode.
+    required: false
+    default: ''
+  verification-receipts:
+    description: Receipt file or directory paths, one per line.
+    required: false
+    default: ''
+  verification-public-key:
+    description: PEM public key path. Requires signed verification receipts when supplied.
+    required: false
+    default: ''
+  verification-min-severity:
+    description: Minimum severity to block on eligible verification evidence.
+    required: false
+    default: '__vettalon_unset__'
+  verification-min-evidence:
+    description: Minimum evidence level (differential, target, or confirmed).
+    required: false
+    default: '__vettalon_unset__'
+  verification-allow-maintainer-confirmed:
+    description: Explicitly accept maintainer-confirmed evidence.
+    required: false
+    default: '__vettalon_unset__'
   gates:
     description: Policy gate conditions, one per line, passed as repeated --gate flags. Blank lines and lines starting with # are ignored.
     required: false
@@ -75,55 +111,44 @@ inputs:
 
 outputs:
   sarif-file:
-    description: Path of the SARIF report (empty when the scan produced none).
-    value: ${{ steps.scan.outputs.sarif-file }}
+    description: Path of the validated local SARIF report, empty if unavailable.
+    value: ${{ steps.run.outputs.sarif-file }}
   exit-code:
-    description: Exit code of the Vettalon run. 0 = passed, 1 = fail-on or a gate was hit, 2 = execution error or incomplete audit.
-    value: ${{ steps.scan.outputs.exit-code || steps.preflight.outputs.exit-code }}
+    description: Effective result. 0 passed, 1 blocked, 2 execution, input, evidence, or upload failure.
+    value: ${{ steps.finish.outputs.exit-code }}
+  raw-exit-code:
+    description: Unchanged CLI exit code, empty when the mode command did not run.
+    value: ${{ steps.run.outputs.raw-exit-code }}
+  exit-reason:
+    description: Stable reason for the effective result.
+    value: ${{ steps.finish.outputs.exit-reason }}
+  tested-sha:
+    description: HEAD of the tested checkout.
+    value: ${{ steps.run.outputs.tested-sha || steps.preflight.outputs.tested-sha }}
+  effective-policy-summary:
+    description: Single-line JSON describing the mode, CLI version, threshold, policy source, and digest.
+    value: ${{ steps.run.outputs.effective-policy-summary }}
+  verification-total-active:
+    description: Number of active findings evaluated by the verification gate.
+    value: ${{ steps.run.outputs.verification-total-active }}
+  verification-verified-backed:
+    description: Active findings backed by the selected evidence policy.
+    value: ${{ steps.run.outputs.verification-verified-backed }}
+  verification-unverified-denominator:
+    description: Active findings without qualifying verification evidence.
+    value: ${{ steps.run.outputs.verification-unverified-denominator }}
+  verification-maintainer-confirmed:
+    description: Active findings with maintainer confirmation, an overlapping count.
+    value: ${{ steps.run.outputs.verification-maintainer-confirmed }}
+  verification-rejected-receipts:
+    description: Number of rejected verification receipts.
+    value: ${{ steps.run.outputs.verification-rejected-receipts }}
 
 runs:
   using: composite
   steps:
-    - name: Check runner OS
-      shell: bash
-      env:
-        RUNNER_OS_NAME: ${{ runner.os }}
-      run: |
-        if [[ "$RUNNER_OS_NAME" != "Linux" && "$RUNNER_OS_NAME" != "macOS" ]]; then
-          echo "::error::Vettalon runs on Linux and macOS runners only (this runner is $RUNNER_OS_NAME). Use runs-on: ubuntu-latest or macos-latest."
-          exit 1
-        fi
-
-    - name: Validate mode inputs
+    - name: Validate runner and mode inputs
       id: preflight
-      shell: bash
-      env:
-        INPUT_MODE: ${{ inputs.mode }}
-        INPUT_TOOLCHAIN_SCOPE: ${{ inputs.toolchain-scope }}
-        INPUT_TOOLCHAIN_AGENT: ${{ inputs.toolchain-agent }}
-        INPUT_ALLOW_INCOMPLETE: ${{ inputs.allow-incomplete }}
-        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
-        INPUT_PATH: ${{ inputs.path }}
-        INPUT_PROFILE: ${{ inputs.profile }}
-        INPUT_GATES: ${{ inputs.gates }}
-        INPUT_CONFIG: ${{ inputs.config }}
-        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/run-toolchain.sh" --validate
-
-    - name: Install semgrep and gitleaks
-      if: inputs.mode == 'scan' && inputs.install-scanners == 'true'
-      shell: bash
-      run: bash "$GITHUB_ACTION_PATH/scripts/install-scanners.sh"
-
-    - name: Install vettalon
-      shell: bash
-      env:
-        VETTALON_VERSION: ${{ inputs.version }}
-        VETTALON_INSTALL_METHOD: ${{ inputs.install-method }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/install-vettalon.sh"
-
-    - name: Run Vettalon
-      id: scan
       shell: bash
       env:
         INPUT_MODE: ${{ inputs.mode }}
@@ -137,69 +162,76 @@ runs:
         INPUT_GATES: ${{ inputs.gates }}
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
-      run: |
-        set -uo pipefail
-        if [[ "$INPUT_MODE" == toolchain ]]; then
-          exec bash "$GITHUB_ACTION_PATH/scripts/run-toolchain.sh"
-        fi
-        if [[ "$INPUT_SARIF_FILE" == *$'\n'* || -z "$INPUT_SARIF_FILE" ]]; then
-          echo "::error::sarif-file must be a non-empty single-line path"
-          echo "exit-code=2" >> "$GITHUB_OUTPUT"
-          echo "sarif-exists=false" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        args=(scan --profile "$INPUT_PROFILE" --sarif "$INPUT_SARIF_FILE")
-        if [[ -n "$INPUT_FAIL_ON" ]]; then
-          args+=(--fail-on "$INPUT_FAIL_ON")
-        fi
-        if [[ -n "$INPUT_CONFIG" ]]; then
-          args+=(--config "$INPUT_CONFIG")
-        fi
-        while IFS= read -r line || [[ -n "$line" ]]; do
-          line="${line#"${line%%[![:space:]]*}"}"
-          line="${line%"${line##*[![:space:]]}"}"
-          [[ -z "$line" || "$line" == \#* ]] && continue
-          args+=(--gate "$line")
-        done <<< "$INPUT_GATES"
-        # "--" keeps a path that starts with "-" from being read as a flag.
-        args+=(-- "$INPUT_PATH")
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_ORG_POLICY: ${{ inputs.org-policy }}
+        INPUT_ORG_POLICY_PUBKEY: ${{ inputs.org-policy-pubkey }}
+        INPUT_VERIFICATION_REPORT: ${{ inputs.verification-report }}
+        INPUT_VERIFICATION_RECEIPTS: ${{ inputs.verification-receipts }}
+        INPUT_VERIFICATION_PUBLIC_KEY: ${{ inputs.verification-public-key }}
+        INPUT_VERIFICATION_MIN_SEVERITY: ${{ inputs.verification-min-severity }}
+        INPUT_VERIFICATION_MIN_EVIDENCE: ${{ inputs.verification-min-evidence }}
+        INPUT_VERIFICATION_ALLOW_MAINTAINER_CONFIRMED: ${{ inputs.verification-allow-maintainer-confirmed }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-action.sh" --preflight
 
-        rm -f -- "$INPUT_SARIF_FILE"
-        echo "[vettalon-action] vettalon ${args[*]}"
-        code=0
-        vettalon "${args[@]}" || code=$?
-        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+    - name: Install semgrep and gitleaks
+      id: scanners
+      if: inputs.mode == 'scan' && inputs.install-scanners == 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-scanners.sh"
 
-        if [[ -s "$INPUT_SARIF_FILE" ]]; then
-          python3 "$GITHUB_ACTION_PATH/scripts/rebase-sarif.py" \
-            "$INPUT_SARIF_FILE" "$INPUT_PATH" "$GITHUB_WORKSPACE" \
-            || echo "::warning::could not rewrite SARIF paths for $INPUT_PATH"
-          echo "sarif-file=$INPUT_SARIF_FILE" >> "$GITHUB_OUTPUT"
-          echo "sarif-exists=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "::warning::vettalon did not write a SARIF file (exit code $code)"
-          echo "sarif-file=" >> "$GITHUB_OUTPUT"
-          echo "sarif-exists=false" >> "$GITHUB_OUTPUT"
-        fi
-        # Never fail here: the SARIF upload must run first.
-        exit 0
-
-    - name: Upload SARIF to code scanning
-      if: inputs.upload-sarif == 'true' && steps.scan.outputs.sarif-exists == 'true'
-      uses: github/codeql-action/upload-sarif@v4
-      with:
-        sarif_file: ${{ steps.scan.outputs.sarif-file }}
-        category: ${{ inputs.category || (inputs.mode == 'toolchain' && 'vettalon-toolchain' || '') }}
-
-    - name: Report scan result
-      if: always() && steps.scan.outputs.exit-code != '' && steps.scan.outputs.exit-code != '0'
+    - name: Install vettalon
+      id: install
       shell: bash
       env:
-        SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit-code }}
-      run: |
-        if [[ "$SCAN_EXIT_CODE" == "1" ]]; then
-          echo "::error::Vettalon found issues at or above the fail-on threshold, or a policy gate failed (exit 1). See the scan log and the code scanning alerts."
-        else
-          echo "::error::Vettalon could not complete the scan (exit $SCAN_EXIT_CODE). See the scan log above."
-        fi
-        exit "$SCAN_EXIT_CODE"
+        VETTALON_VERSION: ${{ inputs.version }}
+        VETTALON_INSTALL_METHOD: ${{ inputs.install-method }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-vettalon.sh"
+
+    - name: Run Vettalon
+      id: run
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_TOOLCHAIN_SCOPE: ${{ inputs.toolchain-scope }}
+        INPUT_TOOLCHAIN_AGENT: ${{ inputs.toolchain-agent }}
+        INPUT_ALLOW_INCOMPLETE: ${{ inputs.allow-incomplete }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_GATES: ${{ inputs.gates }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_ORG_POLICY: ${{ inputs.org-policy }}
+        INPUT_ORG_POLICY_PUBKEY: ${{ inputs.org-policy-pubkey }}
+        INPUT_VERIFICATION_REPORT: ${{ inputs.verification-report }}
+        INPUT_VERIFICATION_RECEIPTS: ${{ inputs.verification-receipts }}
+        INPUT_VERIFICATION_PUBLIC_KEY: ${{ inputs.verification-public-key }}
+        INPUT_VERIFICATION_MIN_SEVERITY: ${{ inputs.verification-min-severity }}
+        INPUT_VERIFICATION_MIN_EVIDENCE: ${{ inputs.verification-min-evidence }}
+        INPUT_VERIFICATION_ALLOW_MAINTAINER_CONFIRMED: ${{ inputs.verification-allow-maintainer-confirmed }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-action.sh"
+
+    - name: Upload SARIF to code scanning
+      id: upload
+      if: inputs.upload-sarif == 'true' && steps.run.outputs.upload-file != '' && steps.run.outputs.exit-code != '2'
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        sarif_file: ${{ steps.run.outputs.upload-file }}
+        category: ${{ inputs.category || (inputs.mode != 'scan' && format('vettalon-{0}', inputs.mode) || '') }}
+
+    - name: Report Vettalon result
+      id: finish
+      if: always()
+      shell: bash
+      env:
+        RUN_CODE: ${{ steps.run.outputs.exit-code }}
+        RUN_REASON: ${{ steps.run.outputs.exit-reason }}
+        PREFLIGHT_CODE: ${{ steps.preflight.outputs.exit-code }}
+        PREFLIGHT_REASON: ${{ steps.preflight.outputs.exit-reason }}
+        SCANNERS_OUTCOME: ${{ steps.scanners.outcome }}
+        INSTALL_OUTCOME: ${{ steps.install.outcome }}
+        UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        UPLOAD_FILE: ${{ steps.run.outputs.upload-file }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-action.sh" --finish

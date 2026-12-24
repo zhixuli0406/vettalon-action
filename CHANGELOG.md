@@ -6,6 +6,30 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-24
+
+### Added
+
+- Offline dependency checks and strict verification gates using Vettalon CLI v0.12.0 or newer.
+- Repository policy input with capability detection and explicit severity overrides. Reserved organization policy inputs fail closed.
+- Effective and raw statuses, stable exit reasons, tested commit, policy summary, and verification evidence counters.
+
+### Changed
+
+- All four modes validate private reports before publishing local SARIF. A separate projection is uploaded before reporting a threshold block.
+- Invalid, missing, or contradictory reports and failed uploads return Action status `2`. Windows preflight publishes failure outputs before stopping.
+- Omitted `fail-on` preserves repository policy or the mode default.
+
+### Security
+
+- Pin external GitHub Actions to full commit SHAs. Scope code-scanning write permission to the trusted upload job.
+- Remove private runner metadata and receipt paths from SARIF uploads.
+
+### Documentation
+
+- [Blocking Mode & Break-Glass Responsibility](README.md#blocking-mode--break-glass-responsibility) assigns emergency override design and maintenance to customers who enable blocking. Where applicable law permits, Dudu Technology Ltd. limits liability for indirect or consequential damages from deployment delays or business interruption caused by incorrect blocks or configuration errors.
+- [Evidence-Backed Filtering](README.md#evidence-backed-filtering) describes how verification credit depends on the recorded environment and selected policy. Unverified findings still require triage, and compliance certification and third-party attestation require their own assessment.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

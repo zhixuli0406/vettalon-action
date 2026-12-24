@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "repo": ".",
+  "started_at": "2026-12-24T00:00:00Z",
+  "profile": {
+    "mode": "quick"
+  },
+  "engines_run": [],
+  "engines_missing": [],
+  "summary": {
+    "total_findings": 0,
+    "by_severity": {
+      "critical": 0,
+      "high": 0,
+      "medium": 0,
+      "low": 0,
+      "info": 0
+    },
+    "engines_run_count": 1,
+    "engines_missing_count": 3,
+    "ai_audit_candidates": 0,
+    "ai_audit_refuted": 0,
+    "ai_audit_needs_human": 0,
+    "poc_ran": 0,
+    "needs_human_by_severity": {
+      "critical": 0,
+      "high": 0,
+      "medium": 0,
+      "low": 0,
+      "info": 0
+    },
+    "gate_includes_needs_human": false,
+    "coverage": {
+      "modules_total": 0,
+      "selected": 0,
+      "scanned": 0,
+      "skipped": 0,
+      "partially_reviewed": 0,
+      "covered": 0,
+      "shallow": 0,
+      "candidate": 0,
+      "deferred": 0,
+      "failed": 0,
+      "partial": false
+    },
+    "precheck_refuted": 0,
+    "carried_from_prior": 0
+  },
+  "findings": [],
+  "run_status": "incomplete",
+  "incomplete_reason": "units_failed"
+}
