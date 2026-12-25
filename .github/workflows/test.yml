@@ -43,16 +43,44 @@ jobs:
         with:
           mode: toolchain
           upload-sarif: 'yes'
+      - name: Reject invalid ast-slice-mode enum
+        id: invalid_ast_enum
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: scan
+          ast-slice-mode: unsupported
+          upload-sarif: 'false'
+      - name: Reject ast-slice-mode on non-scan mode
+        id: invalid_ast_mode
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: deps-check
+          ast-slice-mode: shadow
+          upload-sarif: 'false'
       - name: Check preflight rejection outputs
         shell: bash
         env:
           OUTCOME: ${{ steps.invalid_toolchain.outcome }}
           EXIT_CODE: ${{ steps.invalid_toolchain.outputs.exit-code }}
           SARIF_FILE: ${{ steps.invalid_toolchain.outputs.sarif-file }}
+          AST_ENUM_OUTCOME: ${{ steps.invalid_ast_enum.outcome }}
+          AST_ENUM_CODE: ${{ steps.invalid_ast_enum.outputs.exit-code }}
+          AST_ENUM_REASON: ${{ steps.invalid_ast_enum.outputs.exit-reason }}
+          AST_MODE_OUTCOME: ${{ steps.invalid_ast_mode.outcome }}
+          AST_MODE_CODE: ${{ steps.invalid_ast_mode.outputs.exit-code }}
+          AST_MODE_REASON: ${{ steps.invalid_ast_mode.outputs.exit-reason }}
         run: |
           test "$OUTCOME" = failure
           test "$EXIT_CODE" = 2
           test -z "$SARIF_FILE"
+          test "$AST_ENUM_OUTCOME" = failure
+          test "$AST_ENUM_CODE" = 2
+          test "$AST_ENUM_REASON" = invalid-input
+          test "$AST_MODE_OUTCOME" = failure
+          test "$AST_MODE_CODE" = 2
+          test "$AST_MODE_REASON" = invalid-input
 
   self-test:
     name: Self-test (${{ matrix.os }})
@@ -68,17 +96,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # The scan regression also exercises the CLI source install path.
-      # Cache cargo downloads and the build directory, keyed on the upstream
-      # commit, so repeat runs do not recompile everything.
-      - name: Resolve upstream vettalon commit
-        id: upstream
-        shell: bash
-        run: |
-          sha="$(git ls-remote https://github.com/zhixuli0406/vettalon.git HEAD | cut -f1)"
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve upstream HEAD"; exit 1; }
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
+      # The scan regression also exercises the CLI source install path pinned
+      # to a release tag. Cache cargo downloads and the build directory keyed
+      # on that pinned tag, with Cargo parallelism capped at 4.
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -87,7 +107,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ${{ runner.temp }}/vettalon-target
-          key: vettalon-src-${{ runner.os }}-${{ runner.arch }}-${{ steps.upstream.outputs.sha }}
+          key: vettalon-src-${{ runner.os }}-${{ runner.arch }}-v0.15.0
           restore-keys: |
             vettalon-src-${{ runner.os }}-${{ runner.arch }}-
 
@@ -98,6 +118,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/vettalon-target
         with:
+          version: v0.15.0
           path: test/fixture
           install-method: source
           fail-on: none
@@ -133,6 +154,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/vettalon-target
         with:
+          version: v0.15.0
           path: test/fixture
           install-method: source
           install-scanners: 'false'
@@ -306,6 +328,159 @@ jobs:
           test "$INCOMPLETE_RAW" = 2
           test -s "$INCOMPLETE_SARIF"
 
+  ast-slice-v015:
+    name: AST slice v0.15.0 matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create synthetic JS/TS AST fixtures
+        shell: bash
+        run: |
+          mkdir -p ci-ast-clean ci-ast-syntax
+          cat > ci-ast-clean/app.ts <<'EOF'
+          import { exec } from "child_process";
+          export function runCommand(userInput: string) {
+            return exec(userInput);
+          }
+          EOF
+          cat > ci-ast-syntax/broken.ts <<'EOF'
+          import { exec } from "child_process";
+          export function brokenCommand(userInput: string {
+            return exec(userInput);
+          EOF
+          git add ci-ast-clean/app.ts ci-ast-syntax/broken.ts
+      - name: Run AST off baseline (v0.15.0 release)
+        id: ast_off
+        uses: ./
+        with:
+          mode: scan
+          version: v0.15.0
+          path: ci-ast-clean
+          ast-slice-mode: off
+          fail-on: none
+          sarif-file: ast-off.sarif
+          upload-sarif: 'FALSE'
+      - name: Run AST shadow mode (v0.15.0 release)
+        id: ast_shadow
+        uses: ./
+        with:
+          mode: scan
+          version: v0.15.0
+          path: ci-ast-clean
+          ast-slice-mode: shadow
+          fail-on: none
+          install-scanners: 'false'
+          sarif-file: ast-shadow.sarif
+          upload-sarif: 'false'
+      - name: Run AST strict mode on clean TS (v0.15.0 release)
+        id: ast_strict_clean
+        uses: ./
+        with:
+          mode: scan
+          version: v0.15.0
+          path: ci-ast-clean
+          ast-slice-mode: strict
+          fail-on: none
+          install-scanners: 'false'
+          sarif-file: ast-strict-clean.sarif
+          upload-sarif: 'false'
+      - name: Run AST strict mode on syntax-error TS (v0.15.0 release)
+        id: ast_strict_syntax
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: scan
+          version: v0.15.0
+          path: ci-ast-syntax
+          ast-slice-mode: strict
+          fail-on: none
+          install-scanners: 'false'
+          sarif-file: ast-strict-syntax.sarif
+          upload-sarif: 'false'
+      - name: Verify AST v0.15.0 matrix invariants
+        shell: bash
+        env:
+          OFF_CODE: ${{ steps.ast_off.outputs.exit-code }}
+          OFF_MODE: ${{ steps.ast_off.outputs.ast-slice-mode }}
+          OFF_UPLOAD: ${{ steps.ast_off.outputs.upload-outcome }}
+          OFF_DIAG: ${{ steps.ast_off.outputs.ast-slice-diagnostics-file }}
+          OFF_N: ${{ steps.ast_off.outputs.verification-total-active }}
+          OFF_V: ${{ steps.ast_off.outputs.verification-verified-backed }}
+          OFF_U: ${{ steps.ast_off.outputs.verification-unverified-denominator }}
+          OFF_SUMMARY: ${{ steps.ast_off.outputs.effective-policy-summary }}
+          SHADOW_CODE: ${{ steps.ast_shadow.outputs.exit-code }}
+          SHADOW_MODE: ${{ steps.ast_shadow.outputs.ast-slice-mode }}
+          SHADOW_DIAG: ${{ steps.ast_shadow.outputs.ast-slice-diagnostics-file }}
+          SHADOW_N: ${{ steps.ast_shadow.outputs.verification-total-active }}
+          SHADOW_V: ${{ steps.ast_shadow.outputs.verification-verified-backed }}
+          SHADOW_U: ${{ steps.ast_shadow.outputs.verification-unverified-denominator }}
+          SHADOW_SUMMARY: ${{ steps.ast_shadow.outputs.effective-policy-summary }}
+          STRICT_CLEAN_CODE: ${{ steps.ast_strict_clean.outputs.exit-code }}
+          STRICT_CLEAN_DIAG: ${{ steps.ast_strict_clean.outputs.ast-slice-diagnostics-file }}
+          STRICT_SYN_OUTCOME: ${{ steps.ast_strict_syntax.outcome }}
+          STRICT_SYN_CODE: ${{ steps.ast_strict_syntax.outputs.exit-code }}
+          STRICT_SYN_RAW: ${{ steps.ast_strict_syntax.outputs.raw-exit-code }}
+          STRICT_SYN_REASON: ${{ steps.ast_strict_syntax.outputs.exit-reason }}
+          STRICT_SYN_UPLOAD: ${{ steps.ast_strict_syntax.outputs.upload-outcome }}
+          STRICT_SYN_DIAG: ${{ steps.ast_strict_syntax.outputs.ast-slice-diagnostics-file }}
+        run: |
+          test "$OFF_CODE" = 0
+          test "$OFF_MODE" = off
+          test "$OFF_UPLOAD" = skipped
+          test -z "$OFF_DIAG"
+          test "$SHADOW_CODE" = 0
+          test "$SHADOW_MODE" = shadow
+          test -s "$SHADOW_DIAG"
+          test "$STRICT_CLEAN_CODE" = 0
+          test -s "$STRICT_CLEAN_DIAG"
+          test "$STRICT_CLEAN_DIAG" != "$SHADOW_DIAG"
+          test "$STRICT_SYN_OUTCOME" = failure
+          test "$STRICT_SYN_CODE" = 2
+          test "$STRICT_SYN_RAW" = 2
+          test "$STRICT_SYN_REASON" = ast-slice-syntax-error
+          test "$STRICT_SYN_UPLOAD" = skipped
+          test -s "$STRICT_SYN_DIAG"
+          python3 - "$OFF_N" "$OFF_V" "$OFF_U" "$SHADOW_N" "$SHADOW_V" "$SHADOW_U" "$OFF_SUMMARY" "$SHADOW_SUMMARY" "$SHADOW_DIAG" "$STRICT_SYN_DIAG" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          off_n, off_v, off_u, sh_n, sh_v, sh_u = sys.argv[1:7]
+          for label, raw in (("off_n", off_n), ("off_v", off_v), ("off_u", off_u),
+                             ("sh_n", sh_n), ("sh_v", sh_v), ("sh_u", sh_u)):
+              assert raw.isdigit(), f"{label} must be a non-negative integer, got {raw!r}"
+          on, ov, ou = int(off_n), int(off_v), int(off_u)
+          sn, sv, su = int(sh_n), int(sh_v), int(sh_u)
+          assert on >= 1, f"Expected active finding hit on git-tracked TS fixture, got N={on}"
+          assert on == ov + ou and sn == sv + su
+          assert (on, ov, ou) == (sn, sv, su), ((on, ov, ou), (sn, sv, su))
+          assert ov == 0 and sv == 0, "Static AST evidence must not confer verified_backed credit"
+
+          off_sum = json.loads(sys.argv[7])
+          sh_sum = json.loads(sys.argv[8])
+          assert off_sum["ast_slice_mode"] == "off" and off_sum["cli_version"] == "0.15.0"
+          assert sh_sum["ast_slice_mode"] == "shadow" and sh_sum["cli_version"] == "0.15.0"
+          sh_diag = json.loads(Path(sys.argv[9]).read_text(encoding="utf-8"))
+          syn_diag = json.loads(Path(sys.argv[10]).read_text(encoding="utf-8"))
+          assert sh_diag["ast_slice_mode"] == "shadow"
+          assert sh_diag["ast_slice_summary"]["total_units"] >= 1
+          assert sh_diag["ast_slice_summary"]["evaluated"] >= 1
+          assert sh_diag["ast_slice_summary"]["incomplete"] == 0
+          assert sh_diag["verification_gate"]["total_active_findings"] == sn
+          assert sh_diag["verification_gate"]["verified_backed_count"] == sv
+          assert sh_diag["verification_gate"]["unverified_denominator"] == su
+          assert syn_diag["ast_slice_mode"] == "strict"
+          assert syn_diag["effective_exit_code"] == 2
+          assert syn_diag["exit_reason"] == "ast-slice-syntax-error"
+          assert syn_diag["ast_slice_summary"]["incomplete"] >= 1
+          assert syn_diag["ast_slice_summary"]["incomplete_reasons"].get("parse_error", 0) >= 1
+          PY
+
   trusted-upload:
     name: Upload SARIF before reporting a block
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -317,7 +492,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Upload a blocking verification gate
+      - name: Upload a blocking verification gate (case-insensitive TRUE)
         id: verification
         continue-on-error: true
         uses: ./
@@ -326,6 +501,7 @@ jobs:
           version: v0.12.0
           verification-report: test/verification-fixture/block.json
           verification-allow-maintainer-confirmed: 'true'
+          upload-sarif: 'TRUE'
           category: vettalon-action-upload-test
       - name: Check upload did not replace the blocking result
         shell: bash
@@ -335,9 +511,70 @@ jobs:
           EXIT_REASON: ${{ steps.verification.outputs.exit-reason }}
           RAW_EXIT_CODE: ${{ steps.verification.outputs.raw-exit-code }}
           SARIF_FILE: ${{ steps.verification.outputs.sarif-file }}
+          UPLOAD_OUTCOME: ${{ steps.verification.outputs.upload-outcome }}
         run: |
           test "$OUTCOME" = failure
           test "$EXIT_CODE" = 1
           test "$EXIT_REASON" = threshold-blocked
           test "$RAW_EXIT_CODE" = 1
+          test "$UPLOAD_OUTCOME" = success
           test -s "$SARIF_FILE"
+      - name: Create syntax-error TS fixture for strict upload skip verification
+        shell: bash
+        run: |
+          mkdir -p ci-ast-upload-skip
+          cat > ci-ast-upload-skip/broken.ts <<'EOF'
+          import { exec } from "child_process";
+          export function brokenCommand(userInput: string {
+            return exec(userInput);
+          EOF
+          git add ci-ast-upload-skip/broken.ts
+      - name: Verify strict AST exit 2 skips Code Scanning upload
+        id: strict_skip
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: scan
+          version: v0.15.0
+          path: ci-ast-upload-skip
+          ast-slice-mode: strict
+          fail-on: none
+          sarif-file: strict-skip.sarif
+          upload-sarif: 'TRUE'
+          category: vettalon-action-ast-strict-skip
+      - name: Verify org-policy fail-closed skips Code Scanning upload
+        id: org_policy_skip
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: scan
+          version: v0.15.0
+          org-policy: .github/vettalon-org.policy.toml
+          upload-sarif: 'TRUE'
+          category: vettalon-action-org-policy-skip
+      - name: Check exit 2 upload bans in trusted job
+        shell: bash
+        env:
+          STRICT_OUTCOME: ${{ steps.strict_skip.outcome }}
+          STRICT_CODE: ${{ steps.strict_skip.outputs.exit-code }}
+          STRICT_RAW: ${{ steps.strict_skip.outputs.raw-exit-code }}
+          STRICT_REASON: ${{ steps.strict_skip.outputs.exit-reason }}
+          STRICT_UPLOAD: ${{ steps.strict_skip.outputs.upload-outcome }}
+          STRICT_DIAG: ${{ steps.strict_skip.outputs.ast-slice-diagnostics-file }}
+          ORG_OUTCOME: ${{ steps.org_policy_skip.outcome }}
+          ORG_CODE: ${{ steps.org_policy_skip.outputs.exit-code }}
+          ORG_REASON: ${{ steps.org_policy_skip.outputs.exit-reason }}
+          ORG_UPLOAD: ${{ steps.org_policy_skip.outputs.upload-outcome }}
+          ORG_SARIF: ${{ steps.org_policy_skip.outputs.sarif-file }}
+        run: |
+          test "$STRICT_OUTCOME" = failure
+          test "$STRICT_CODE" = 2
+          test "$STRICT_RAW" = 2
+          test "$STRICT_REASON" = ast-slice-syntax-error
+          test "$STRICT_UPLOAD" = skipped
+          test -s "$STRICT_DIAG"
+          test "$ORG_OUTCOME" = failure
+          test "$ORG_CODE" = 2
+          test "$ORG_REASON" = org-policy-unavailable
+          test "$ORG_UPLOAD" = skipped
+          test -z "$ORG_SARIF"

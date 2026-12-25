@@ -1,10 +1,15 @@
 """Tests for action input validation, audit execution, and SARIF path handling."""
 
+import hashlib
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import re
 import os
 from pathlib import Path
 from shutil import which
+import tarfile
+import threading
 from types import SimpleNamespace
 import subprocess
 import sys
@@ -18,7 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from run_action import Inputs
-from sarif_report import ReportError, load_json, normalize_report, normalized_uri, write_atomic
+from sarif_report import (
+    ReportError, load_json, normalize_report, normalized_uri, redact_secrets,
+    upload_projection, write_atomic,
+)
 
 REDACTED = "__vettalon_external__/redacted"
 
@@ -396,6 +404,12 @@ else:
                 for field in ("locations", "relatedLocations"):
                     run["results"][0][field][0]["physicalLocation"]["artifactLocation"]["uriBaseId"] = "SRCROOT"
         if mode == "verification-gate":
+            if findings:
+                run["results"][0]["properties"]["vettalon"] = {
+                    "verified_backed": True,
+                    "maintainer_confirmed": True,
+                    "trust_tier": "differential_verified",
+                }
             run["properties"]["vettalon"] = {"verification_gate": {
                 "total_active_findings": int(findings),
                 "verified_backed_count": int(findings),
@@ -479,7 +493,12 @@ else:
                 self.assertEqual(json.loads(outputs["effective-policy-summary"]), {
                     "mode": mode, "cli_version": "0.12.0", "threshold": "high",
                     "policy_source": "default", "policy_digest": None,
+                    "ast_slice_mode": "off",
                 })
+                self.assertEqual(outputs["ast-slice-mode"], "off")
+                self.assertEqual(outputs["ast-slice-diagnostics-file"], "")
+                self.assertNotIn("--ast-slice", args)
+                self.assertNotIn("--ast-slice-strict", args)
 
     def test_repeated_receipts_key_and_opt_in_arguments(self):
         key = self.root / "example public.pem"
@@ -611,7 +630,8 @@ else:
         outputs = self.run_mode("scan", doc, 1, **values)
         self.assertEqual(outputs["exit-reason"], "threshold-blocked")
         args = self.calls()[-1]
-        self.assertEqual(args[args.index("--gate") + 1], "severity>=high count>0")
+        self.assertIn("--gate=severity>=high count>0", args)
+        self.assertNotIn("--gate", args)
         self.assertNotIn("--fail-on", args)
         self.assertEqual(json.loads(outputs["effective-policy-summary"])["threshold"], "none")
         self.assertEqual(self.run_mode("scan", doc, 0, **values)["exit-reason"], "result-conflict")
@@ -726,7 +746,7 @@ else:
         run["invocations"] = [{"executionSuccessful": True, "environmentVariables": {"HOME": str(self.home)}}]
         gate["rejected_receipt_count"] = 1
         gate["rejected_receipts"] = [{"receipt_path": private_path}]
-        run["results"][0]["properties"]["vettalon"] = {"receipt_rejections": gate["rejected_receipts"]}
+        run["results"][0]["properties"]["vettalon"]["receipt_rejections"] = gate["rejected_receipts"]
         outputs = self.run_mode("verification-gate", doc, 1, INPUT_UPLOAD_SARIF="true")
         self.assertEqual(outputs["exit-code"], "1")
         for key, value in {
@@ -1146,12 +1166,1485 @@ else:
     def test_upload_guard_and_release_notes(self):
         action = (ROOT / "action.yml").read_text(encoding="utf-8")
         self.assertRegex(action, r"id: upload\n\s+if: [^\n]*steps\.run\.outputs\.exit-code != '2'")
+        self.assertRegex(
+            action,
+            r"id: upload\n\s+if: [^\n]*steps\.run\.outcome == 'success'"
+            r"[^\n]*inputs\.upload-sarif == 'true'"
+            r"[^\n]*steps\.run\.outputs\.upload-file != ''"
+            r"[^\n]*\(steps\.run\.outputs\.effective-exit-code == '0' \|\| steps\.run\.outputs\.effective-exit-code == '1'\)",
+        )
+        for path in (ROOT / "action.yml", ROOT / ".github" / "workflows" / "test.yml"):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"uses:\s*([^\s#]+)", text):
+                ref = match.group(1)
+                if ref == "./":
+                    continue
+                self.assertRegex(ref, r"@[0-9a-f]{40}$", f"Unpinned action in {path.name}: {ref}")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         release = changelog.split("## [1.2.0]", 1)[1].split("## [1.1.0]", 1)[0]
         self.assertIn("[Blocking Mode & Break-Glass Responsibility](README.md#", release)
         self.assertIn("[Evidence-Backed Filtering](README.md#", release)
         self.assertIn("indirect or consequential damages", release)
         self.assertIn("Unverified findings still require triage", release)
+        release_130 = changelog.split("## [1.3.0]", 1)[1].split("## [1.2.0]", 1)[0]
+        self.assertIn("ast-slice-mode", release_130)
+        self.assertIn("ast-slice-diagnostics-file", release_130)
+        self.assertIn("GITHUB_STEP_SUMMARY", release_130)
+        self.assertIn("publicly visible", release_130)
+        self.assertIn("zero false positives or zero false negatives", release_130)
+        self.assertIn("audit-supporting technical evidence only", release_130)
+        self.assertIn("break-glass override policies remain customer-owned", release_130)
+
+    def ast_scan_pair(
+        self, *, findings=True, total_units=1, evaluated=1, skipped=0, incomplete=0,
+        incomplete_reasons=None, by_finding=None, include_gate=True, run_incomplete=False,
+    ):
+        doc = self.stub_document("scan", findings=findings, incomplete=run_incomplete)
+        run = doc["runs"][0]
+        audit = self.scan_audit(doc)
+        if findings:
+            audit["findings"][0]["id"] = "semgrep-fixture-1"
+            audit["findings"][0]["file"] = "app.ts"
+            audit["findings"][0]["line"] = 3
+        ast_summary = {
+            "total_units": total_units,
+            "evaluated": evaluated,
+            "skipped": skipped,
+            "incomplete": incomplete,
+            "incomplete_reasons": dict(incomplete_reasons or {}),
+        }
+        run["properties"]["vettalon"] = {}
+        if include_gate:
+            active = int(findings)
+            run["properties"]["vettalon"]["verification_gate"] = {
+                "total_active_findings": active,
+                "verified_backed_count": 0,
+                "unverified_denominator": active,
+                "maintainer_confirmed_count": 0,
+                "maintainer_confirmed_is_overlapping": True,
+                "rejected_receipt_count": 0,
+                "rejected_receipts": [],
+                "gate_verdict": "pass",
+                "incomplete_reasons": [],
+            }
+            if findings:
+                run["results"][0]["properties"]["vettalon"] = {
+                    "verified_backed": False,
+                    "trust_tier": "static_only",
+                    "maintainer_confirmed": False,
+                }
+        if by_finding is not None or total_units or evaluated or skipped or incomplete or incomplete_reasons:
+            run["properties"]["vettalon"]["ast_slice"] = dict(ast_summary)
+            audit["ast_slice"] = {**ast_summary, "by_finding": by_finding or {}}
+            if findings:
+                run["results"][0]["properties"]["vettalon_ast_slice"] = {
+                    "evidence_kind": "static_ast_evidence",
+                    "status": "incomplete" if incomplete else ("evaluated" if evaluated else "skipped"),
+                }
+        return doc, audit
+
+    def test_ast_slice_preflight_validation_and_mode_restriction(self):
+        for bad_value in ("on", "true", "invalid", " shadow "):
+            with self.subTest(bad_value=bad_value):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_AST_SLICE_MODE=bad_value)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(self.get_outputs()["exit-reason"], "invalid-input")
+                self.assertEqual(self.calls(), [])
+        for mode in ("toolchain", "deps-check", "verification-gate"):
+            for ast_mode in ("shadow", "strict", "SHADOW", "STRICT"):
+                with self.subTest(mode=mode, ast_mode=ast_mode):
+                    extra = {"INPUT_VERIFICATION_REPORT": str(self.audit)} if mode == "verification-gate" else {}
+                    res = self.run_action(
+                        "--preflight", INPUT_MODE=mode, INPUT_AST_SLICE_MODE=ast_mode, **extra,
+                    )
+                    self.assertEqual(res.returncode, 2)
+                    self.assertEqual(self.get_outputs()["exit-reason"], "invalid-input")
+                    self.assertEqual(self.calls(), [])
+        for raw, expected in (("OFF", "off"), ("Shadow", "shadow"), ("STRICT", "strict")):
+            with self.subTest(raw=raw):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_AST_SLICE_MODE=raw)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(self.get_outputs()["ast-slice-mode"], expected)
+
+    def test_ast_slice_version_and_help_capability_gate(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        shadow_only_help = "      --ast-slice\n"
+        doc, audit = self.ast_scan_pair(findings=False, total_units=0, evaluated=0, by_finding={})
+        doc["runs"][0]["properties"]["vettalon"]["ast_slice"] = {
+            "total_units": 0, "evaluated": 0, "skipped": 0, "incomplete": 0, "incomplete_reasons": {},
+        }
+        audit["ast_slice"] = {
+            "total_units": 0, "evaluated": 0, "skipped": 0, "incomplete": 0,
+            "incomplete_reasons": {}, "by_finding": {},
+        }
+        for version, accepted in (
+            ("0.14.9", False), ("0.15.0-rc.1", False), ("0.15.0-alpha.1", False),
+            ("0.15.1-rc.1", False), ("0.16.0-beta.2", False),
+            ("0.15.0", True), ("v0.15.0+build.1", True), ("0.15.1", True), ("0.15.1+meta.2", True),
+        ):
+            with self.subTest(version=version):
+                outputs = self.run_mode(
+                    "scan", doc, 0,
+                    INPUT_AST_SLICE_MODE="shadow",
+                    STUB_VERSION=f"vettalon {version}",
+                    STUB_HELP=full_help,
+                    STUB_AUDIT=json.dumps(audit),
+                )
+                self.assertEqual(outputs["exit-reason"], "passed" if accepted else "cli-unsupported")
+                if not accepted:
+                    self.assertEqual(outputs["exit-code"], "2")
+                    self.assertEqual(outputs["effective-exit-code"], "2")
+                    self.assertEqual(outputs["raw-exit-code"], "")
+                    self.assertEqual(outputs["sarif-file"], "")
+                    self.assertNotIn("upload-file", outputs)
+        # Missing --ast-slice in help must fail closed with cli-unsupported (never downgrade to off).
+        outputs = self.run_mode(
+            "scan", doc, 0, INPUT_AST_SLICE_MODE="shadow",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP="usage", STUB_AUDIT=json.dumps(audit),
+        )
+        self.assertEqual(outputs["exit-reason"], "cli-unsupported")
+        self.assertEqual(outputs["raw-exit-code"], "")
+        # Missing --ast-slice-strict for strict mode must fail closed with cli-unsupported.
+        outputs = self.run_mode(
+            "scan", doc, 0, INPUT_AST_SLICE_MODE="strict",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=shadow_only_help, STUB_AUDIT=json.dumps(audit),
+        )
+        self.assertEqual(outputs["exit-reason"], "cli-unsupported")
+        self.assertEqual(outputs["raw-exit-code"], "")
+
+    def test_ast_slice_argv_and_off_vs_shadow_denominator_parity(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        off_doc, off_audit = self.ast_scan_pair(findings=True, total_units=0, evaluated=0)
+        off_out = self.run_mode(
+            "scan", off_doc, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="off",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(off_audit),
+        )
+        off_args = self.calls()[-1]
+        self.assertNotIn("--ast-slice", off_args)
+        self.assertNotIn("--ast-slice-strict", off_args)
+        self.assertEqual(off_out["ast-slice-mode"], "off")
+        self.assertEqual(off_out["ast-slice-diagnostics-file"], "")
+
+        sh_doc, sh_audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence", "status": "evaluated",
+                "chain": [{"path": "app.ts", "line": 3, "byte_start": 10, "byte_end": 14}],
+            }},
+        )
+        sh_out = self.run_mode(
+            "scan", sh_doc, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(sh_audit),
+        )
+        sh_args = self.calls()[-1]
+        self.assertIn("--ast-slice", sh_args)
+        self.assertNotIn("--ast-slice-strict", sh_args)
+        self.assertLess(sh_args.index("--ast-slice"), sh_args.index("--"))
+        self.assertEqual(sh_out["ast-slice-mode"], "shadow")
+        self.assertEqual(json.loads(sh_out["effective-policy-summary"])["ast_slice_mode"], "shadow")
+        self.assertTrue(Path(sh_out["ast-slice-diagnostics-file"]).is_file())
+        # VerifiedGate denominator N = V + U must be identical between off and shadow.
+        for key in ("verification-total-active", "verification-verified-backed", "verification-unverified-denominator"):
+            self.assertEqual(off_out[key], sh_out[key])
+        self.assertEqual(sh_out["verification-total-active"], "1")
+        self.assertEqual(sh_out["verification-verified-backed"], "0")
+        self.assertEqual(sh_out["verification-unverified-denominator"], "1")
+
+        # Strict clean passes both --ast-slice and --ast-slice-strict before --.
+        st_out = self.run_mode(
+            "scan", sh_doc, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(sh_audit),
+        )
+        st_args = self.calls()[-1]
+        self.assertIn("--ast-slice", st_args)
+        self.assertIn("--ast-slice-strict", st_args)
+        self.assertLess(st_args.index("--ast-slice-strict"), st_args.index("--"))
+        self.assertEqual(st_out["exit-code"], "0")
+        self.assertEqual(st_out["effective-exit-code"], "0")
+
+        # Reject static_ast_evidence falsely incrementing verified_backed credit.
+        bad_doc, bad_audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"}},
+        )
+        bad_doc["runs"][0]["results"][0]["properties"]["vettalon"]["verified_backed"] = True
+        bad_doc["runs"][0]["properties"]["vettalon"]["verification_gate"]["verified_backed_count"] = 1
+        bad_doc["runs"][0]["properties"]["vettalon"]["verification_gate"]["unverified_denominator"] = 0
+        bad_out = self.run_mode(
+            "scan", bad_doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(bad_audit),
+        )
+        self.assert_conflict(bad_out, 0)
+
+        # Reject aggregate-only V/U inflation while per-finding flags stay unverified (H1).
+        inflated_doc, inflated_audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"}},
+        )
+        inflated_doc["runs"][0]["properties"]["vettalon"]["verification_gate"]["verified_backed_count"] = 1
+        inflated_doc["runs"][0]["properties"]["vettalon"]["verification_gate"]["unverified_denominator"] = 0
+        self.output.unlink(missing_ok=True)
+        inflated_out = self.run_mode(
+            "scan", inflated_doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(inflated_audit),
+        )
+        self.assert_conflict(inflated_out, 0)
+        self.assertNotIn("verification-verified-backed", inflated_out)
+        self.assertFalse(self.output.exists())
+
+        # Accept valid mixed-evidence scan: 1 differential_verified + 1 static_only -> N=2, V=1, U=1 (H1).
+        mixed_doc, mixed_audit = self.ast_scan_pair(
+            findings=True, total_units=2, evaluated=2,
+            by_finding={
+                "semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"},
+                "semgrep-fixture-2": {"evidence_kind": "static_ast_evidence", "status": "evaluated"},
+            },
+        )
+        second_result = json.loads(json.dumps(mixed_doc["runs"][0]["results"][0]))
+        second_result["partialFingerprints"]["vettalonRootCause/v1"] = "fixture-fingerprint-2"
+        second_result["properties"]["vettalon"] = {
+            "verified_backed": True,
+            "trust_tier": "differential_verified",
+            "maintainer_confirmed": False,
+        }
+        mixed_doc["runs"][0]["results"].append(second_result)
+        mixed_doc["runs"][0]["properties"]["vettalon"]["verification_gate"].update({
+            "total_active_findings": 2,
+            "verified_backed_count": 1,
+            "unverified_denominator": 1,
+        })
+        second_finding = json.loads(json.dumps(mixed_audit["findings"][0]))
+        second_finding["id"] = "semgrep-fixture-2"
+        second_finding["root_fingerprint"] = "fixture-fingerprint-2"
+        mixed_audit["findings"].append(second_finding)
+        mixed_audit["summary"]["total_findings"] = 2
+        mixed_audit["summary"]["by_severity"]["high"] = 2
+        mixed_out = self.run_mode(
+            "scan", mixed_doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(mixed_audit),
+        )
+        self.assertEqual(mixed_out["exit-code"], "0")
+        self.assertEqual(mixed_out["verification-total-active"], "2")
+        self.assertEqual(mixed_out["verification-verified-backed"], "1")
+        self.assertEqual(mixed_out["verification-unverified-denominator"], "1")
+
+        # Reject audit vs SARIF AST count mismatch.
+        mismatch_doc, mismatch_audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"}},
+        )
+        mismatch_doc["runs"][0]["properties"]["vettalon"]["ast_slice"]["evaluated"] = 0
+        mismatch_doc["runs"][0]["properties"]["vettalon"]["ast_slice"]["skipped"] = 1
+        mm_out = self.run_mode(
+            "scan", mismatch_doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(mismatch_audit),
+        )
+        self.assert_conflict(mm_out, 0)
+
+    def test_ast_slice_strict_exit_2_diagnostics_and_upload_ban(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        # (a) Consistent SARIF + audit JSON with parse_error -> ast-slice-syntax-error, upload banned.
+        doc, audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=0, incomplete=1,
+            incomplete_reasons={"parse_error": 1},
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence", "status": "incomplete", "reason": "parse_error",
+            }},
+        )
+        outputs = self.run_mode(
+            "scan", doc, 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="TRUE",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        self.assertEqual(outputs["exit-code"], "2")
+        self.assertEqual(outputs["effective-exit-code"], "2")
+        self.assertEqual(outputs["raw-exit-code"], "2")
+        self.assertEqual(outputs["exit-reason"], "ast-slice-syntax-error")
+        self.assertEqual(outputs["sarif-file"], str(self.output))
+        self.assertNotIn("upload-file", outputs)
+        self.assertFalse(list(self.root.glob("vettalon-upload-*")))
+        diag = json.loads(Path(outputs["ast-slice-diagnostics-file"]).read_text(encoding="utf-8"))
+        self.assertEqual(diag["ast_slice_mode"], "strict")
+        self.assertEqual(diag["effective_exit_code"], 2)
+        self.assertEqual(diag["exit_reason"], "ast-slice-syntax-error")
+        self.assertEqual(diag["ast_slice_summary"]["incomplete"], 1)
+        self.assertEqual(diag["ast_slice_summary"]["incomplete_reasons"], {"parse_error": 1})
+
+        # Non-parse allowlisted incomplete reason -> ast-slice-incomplete.
+        doc_budget, audit_budget = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=0, incomplete=1,
+            incomplete_reasons={"scan_budget_exhausted": 1},
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence", "status": "incomplete", "reason": "scan_budget_exhausted",
+            }},
+        )
+        out_budget = self.run_mode(
+            "scan", doc_budget, 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_budget),
+        )
+        self.assertEqual(out_budget["exit-reason"], "ast-slice-incomplete")
+        self.assertNotIn("upload-file", out_budget)
+
+        # Unknown AST incomplete reason string is collapsed into fixed unknown_reason bucket (H2).
+        doc_unknown, audit_unknown = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=0, incomplete=1,
+            incomplete_reasons={"custom_unlisted_reason_secret_hint": 1},
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence", "status": "incomplete",
+                "reason": "custom_unlisted_reason_secret_hint",
+            }},
+        )
+        out_unknown = self.run_mode(
+            "scan", doc_unknown, 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            GITHUB_RUN_ID="777", GITHUB_RUN_ATTEMPT="1",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_unknown),
+        )
+        self.assertEqual(out_unknown["exit-reason"], "ast-slice-incomplete")
+        diag_unknown_text = Path(out_unknown["ast-slice-diagnostics-file"]).read_text(encoding="utf-8")
+        self.assertNotIn("custom_unlisted_reason_secret_hint", diag_unknown_text)
+        self.assertEqual(
+            json.loads(diag_unknown_text)["ast_slice_summary"]["incomplete_reasons"],
+            {"unknown_reason": 1},
+        )
+        sum_unknown = self.root / "summary-unknown-reason.md"
+        self.run_action(
+            "--finish", RUN_CODE="2", RUN_REASON="ast-slice-incomplete", RUN_OUTCOME="success",
+            UPLOAD_OUTCOME="skipped", GITHUB_STEP_SUMMARY=str(sum_unknown),
+            GITHUB_RUN_ID="777", GITHUB_RUN_ATTEMPT="1",
+            SUMMARY_MODE="scan", SUMMARY_AST_SLICE_MODE="strict", SUMMARY_TESTED_SHA=self.sha,
+            SUMMARY_DIAGNOSTICS_FILE=out_unknown["ast-slice-diagnostics-file"],
+            SUMMARY_INVOCATION_ID=out_unknown["ast-slice-invocation-id"],
+            SUMMARY_EVIDENCE_BASIS=out_unknown["verification-evidence-basis"],
+        )
+        md_unknown = sum_unknown.read_text(encoding="utf-8")
+        self.assertNotIn("custom_unlisted_reason_secret_hint", md_unknown)
+        self.assertIn("unknown_reason=1", md_unknown)
+
+        # (b) Missing SARIF + valid audit JSON with parse_error -> preserves syntax error, N/V/U unavailable, stale SARIF untouched.
+        self.output.write_text("stale prior sarif", encoding="utf-8")
+        out_no_sarif = self.run_mode(
+            "scan", None, 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        self.assertEqual(out_no_sarif["exit-code"], "2")
+        self.assertEqual(out_no_sarif["effective-exit-code"], "2")
+        self.assertEqual(out_no_sarif["exit-reason"], "ast-slice-syntax-error")
+        self.assertEqual(out_no_sarif["sarif-file"], "")
+        self.assertNotIn("upload-file", out_no_sarif)
+        self.assertNotIn("verification-total-active", out_no_sarif)
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "stale prior sarif")
+        diag_no_sarif = json.loads(Path(out_no_sarif["ast-slice-diagnostics-file"]).read_text(encoding="utf-8"))
+        self.assertIsNone(diag_no_sarif["verification_gate"])
+        self.assertEqual(diag_no_sarif["ast_slice_summary"]["incomplete"], 1)
+
+        # (c) Malformed SARIF + malformed audit JSON -> report-invalid, neutral fallback diagnostics, N/V/U unavailable.
+        out_bad = self.run_mode(
+            "scan", "{not-json", 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT="{broken",
+        )
+        self.assertEqual(out_bad["exit-code"], "2")
+        self.assertEqual(out_bad["exit-reason"], "report-invalid")
+        self.assertEqual(out_bad["sarif-file"], "")
+        self.assertNotIn("upload-file", out_bad)
+        self.assertNotIn("verification-total-active", out_bad)
+        diag_bad = json.loads(Path(out_bad["ast-slice-diagnostics-file"]).read_text(encoding="utf-8"))
+        self.assertIsNone(diag_bad["ast_slice_summary"])
+        self.assertIsNone(diag_bad["verification_gate"])
+
+        # (d) Missing both SARIF and audit JSON -> report-missing, never guessed as syntax error.
+        out_missing = self.run_mode(
+            "scan", None, 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help,
+        )
+        self.assertEqual(out_missing["exit-code"], "2")
+        self.assertEqual(out_missing["exit-reason"], "report-missing")
+        self.assertEqual(out_missing["sarif-file"], "")
+        self.assertNotIn("upload-file", out_missing)
+        self.assertNotIn("verification-total-active", out_missing)
+
+        # (e) Strict incomplete > 0 contradicting raw exit 0 -> result-conflict, no upload.
+        out_conflict = self.run_mode(
+            "scan", doc, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        self.assert_conflict(out_conflict, 0)
+
+    def test_ast_slice_attempt_isolation_and_step_outcome_propagation(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        doc, audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"}},
+        )
+        # Same run ID and attempt, two separate invocations -> distinct nonce directories.
+        first = self.run_mode(
+            "scan", doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            GITHUB_RUN_ID="987654", GITHUB_RUN_ATTEMPT="1",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        second = self.run_mode(
+            "scan", doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            GITHUB_RUN_ID="987654", GITHUB_RUN_ATTEMPT="1",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        attempt2 = self.run_mode(
+            "scan", doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            GITHUB_RUN_ID="987654", GITHUB_RUN_ATTEMPT="2",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        paths = [
+            Path(first["ast-slice-diagnostics-file"]),
+            Path(second["ast-slice-diagnostics-file"]),
+            Path(attempt2["ast-slice-diagnostics-file"]),
+        ]
+        self.assertEqual(len({str(p) for p in paths}), 3)
+        self.assertIn("987654-a1-", str(paths[0]))
+        self.assertIn("987654-a2-", str(paths[2]))
+        self.assertEqual(json.loads(paths[2].read_text(encoding="utf-8"))["run_attempt"], "2")
+
+        # Aborted or failed run step ALWAYS resolves to exit 2 in --finish, never green.
+        for outcome in ("failure", "cancelled"):
+            with self.subTest(outcome=outcome):
+                res = self.run_action(
+                    "--finish", RUN_CODE="0", RUN_REASON="passed",
+                    RUN_OUTCOME=outcome, UPLOAD_OUTCOME="skipped",
+                )
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(self.get_outputs(), {"exit-code": "2", "exit-reason": "report-invalid"})
+
+        # Local diagnostics file must NOT be removed by --finish.
+        res = self.run_action(
+            "--finish", RUN_CODE="2", RUN_REASON="ast-slice-syntax-error",
+            RUN_OUTCOME="success", UPLOAD_OUTCOME="skipped",
+            SUMMARY_DIAGNOSTICS_FILE=str(paths[0]),
+            SUMMARY_INVOCATION_ID=first["ast-slice-invocation-id"],
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertTrue(paths[0].is_file())
+
+        # M2: Passing a valid diagnostics file from a different attempt or different invocation
+        # within the same attempt must be rejected on readback and rendered as unavailable.
+        for label, env_override in (
+            ("different-attempt", {
+                "GITHUB_RUN_ID": "987654", "GITHUB_RUN_ATTEMPT": "2",
+                "SUMMARY_DIAGNOSTICS_FILE": str(paths[0]),
+                "SUMMARY_INVOCATION_ID": first["ast-slice-invocation-id"],
+            }),
+            ("same-attempt-different-invocation", {
+                "GITHUB_RUN_ID": "987654", "GITHUB_RUN_ATTEMPT": "1",
+                "SUMMARY_DIAGNOSTICS_FILE": str(paths[0]),
+                "SUMMARY_INVOCATION_ID": second["ast-slice-invocation-id"],
+            }),
+            ("different-run-id", {
+                "GITHUB_RUN_ID": "111111", "GITHUB_RUN_ATTEMPT": "1",
+                "SUMMARY_DIAGNOSTICS_FILE": str(paths[0]),
+                "SUMMARY_INVOCATION_ID": first["ast-slice-invocation-id"],
+            }),
+        ):
+            with self.subTest(label=label):
+                mismatch_summary = self.root / f"summary-{label}.md"
+                res_mm = self.run_action(
+                    "--finish", RUN_CODE="0", RUN_REASON="passed", RUN_OUTCOME="success",
+                    UPLOAD_OUTCOME="skipped", GITHUB_STEP_SUMMARY=str(mismatch_summary),
+                    SUMMARY_MODE="scan", SUMMARY_AST_SLICE_MODE="shadow",
+                    SUMMARY_TESTED_SHA=self.sha, **env_override,
+                )
+                self.assertEqual(res_mm.returncode, 0)
+                md_mm = mismatch_summary.read_text(encoding="utf-8")
+                self.assertIn("| VerifiedGate (`N = V + U`) | `unavailable` |", md_mm)
+                self.assertIn("| AST Slice Summary | `unavailable` |", md_mm)
+
+    def test_redacted_job_summary_leak_prevention_and_disclaimers(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        summary_file = self.root / "step-summary.md"
+        secret_canary = "sk-live-CANARYSECRET9988776655"
+        stderr_canary = "RAW_STDERR_CANARY_DO_NOT_LEAK"
+        snippet_canary = "SNIPPET_CANARY_EVAL_EXEC"
+        message_canary = "FREE_TEXT_FINDING_MESSAGE_CANARY"
+
+        outside_dir = self.home / "outside-secret"
+        outside_dir.mkdir()
+        (outside_dir / "leak.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        (self.project / "escape-link").symlink_to(outside_dir, target_is_directory=True)
+        (self.project / "safe_app.ts").write_text("export const ok = 1;\n", encoding="utf-8")
+        # Workspace-internal file and directory symlinks must also be rejected (H2).
+        (self.project / "internal_file_link.ts").symlink_to(self.project / "safe_app.ts")
+        real_sub = self.project / "real_sub"
+        real_sub.mkdir()
+        (real_sub / "inside.ts").write_text("export const y = 2;\n", encoding="utf-8")
+        (self.project / "internal_dir_link").symlink_to(real_sub, target_is_directory=True)
+
+        doc, audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=0, incomplete=1,
+            incomplete_reasons={"parse_error": 1},
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence",
+                "status": "incomplete",
+                "reason": "parse_error",
+                "chain": [
+                    {"path": "safe_app.ts", "line": 42},
+                    {"path": "dir/[x](y)<tag>.ts", "line": 7},
+                    {"path": "internal_file_link.ts", "line": 8},
+                    {"path": "internal_dir_link/inside.ts", "line": 9},
+                    {"path": "c1\x85ctrl.ts", "line": 10},
+                    {"path": "../outside/leak.ts", "line": 1},
+                    {"path": "escape-link/leak.ts", "line": 2},
+                    {"path": ".env.production", "line": 3},
+                    {"path": f"dir/{secret_canary}.ts", "line": 4},
+                    {"path": "bad\ncontrol.ts", "line": 5},
+                    {"path": "/etc/passwd", "line": 6},
+                ],
+            }},
+        )
+        doc["runs"][0]["results"][0]["message"]["text"] = message_canary
+        audit["findings"][0]["snippet"] = snippet_canary
+        audit["findings"][0]["title"] = message_canary
+
+        outputs = self.run_mode(
+            "scan", doc, 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            GITHUB_RUN_ID="555", GITHUB_RUN_ATTEMPT="3",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help,
+            STUB_AUDIT=json.dumps(audit),
+            STUB_DIAGNOSTICS=f"error: {stderr_canary} {secret_canary} {self.workspace}/secret.ts\n",
+        )
+        diag_path = outputs["ast-slice-diagnostics-file"]
+        diag_text = Path(diag_path).read_text(encoding="utf-8")
+        for canary in (secret_canary, stderr_canary, snippet_canary, message_canary,
+                       str(self.workspace), str(self.home), "escape-link",
+                       "internal_file_link", "internal_dir_link", "c1\x85ctrl",
+                       ".env.production", "/etc/passwd"):
+            self.assertNotIn(canary, diag_text)
+
+        res = self.run_action(
+            "--finish",
+            RUN_CODE=outputs["exit-code"],
+            RUN_REASON=outputs["exit-reason"],
+            RUN_OUTCOME="success",
+            UPLOAD_OUTCOME="skipped",
+            GITHUB_STEP_SUMMARY=str(summary_file),
+            GITHUB_RUN_ID="555",
+            GITHUB_RUN_ATTEMPT="3",
+            SUMMARY_MODE="scan",
+            SUMMARY_AST_SLICE_MODE=outputs["ast-slice-mode"],
+            SUMMARY_TESTED_SHA=outputs["tested-sha"],
+            SUMMARY_DIAGNOSTICS_FILE=diag_path,
+            SUMMARY_INVOCATION_ID=outputs["ast-slice-invocation-id"],
+            SUMMARY_EVIDENCE_BASIS=outputs["verification-evidence-basis"],
+            SUMMARY_VERIFICATION_TOTAL=outputs["verification-total-active"],
+            SUMMARY_VERIFICATION_BACKED=outputs["verification-verified-backed"],
+            SUMMARY_VERIFICATION_UNVERIFIED=outputs["verification-unverified-denominator"],
+        )
+        self.assertEqual(res.returncode, 2)
+        md = summary_file.read_text(encoding="utf-8")
+        for canary in (secret_canary, stderr_canary, snippet_canary, message_canary,
+                       str(self.workspace), str(self.home), "escape-link",
+                       "internal_file_link", "internal_dir_link", "c1\x85ctrl",
+                       ".env.production", "/etc/passwd"):
+            self.assertNotIn(canary, md)
+        self.assertIn("ast-slice-syntax-error", md)
+        self.assertIn("N=1, V=0, U=1", md)
+        self.assertIn("v=differential_receipts;block=verified_only", md)
+        self.assertIn("static_ast_evidence", md)
+        self.assertIn("total_units=1", md)
+        self.assertIn("filtered_out_by_ast_slice=0", md)
+        self.assertIn("parse_error=1", md)
+        self.assertIn("safe\\_app.ts", md)
+        self.assertNotIn("<tag>", md)
+        self.assertIn("&lt;tag&gt;", md)
+        self.assertIn("\\[x\\]\\(y\\)", md)
+        self.assertIn("Dudu Technology Ltd.", md)
+        self.assertIn("public workflow artifact", md)
+        self.assertIn("False-Negative Trade-Off", md)
+        self.assertIn("Unverified != Safe", md)
+        self.assertIn("Non-Certification & Break-Glass Policy", md)
+
+        # R2-M2: Distinguish V evidence basis from blocking threshold policy across modes.
+        vg_out = self.run_mode(
+            "verification-gate", self.stub_document("verification-gate", findings=True, verdict="block"), 1,
+            INPUT_VERIFICATION_ALLOW_MAINTAINER_CONFIRMED="true",
+        )
+        self.assertEqual(
+            vg_out["verification-evidence-basis"],
+            "v=differential_receipts;block=verified_or_maintainer_confirmed",
+        )
+        summary_confirmed = self.root / "summary-confirmed.md"
+        res_c = self.run_action(
+            "--finish", RUN_CODE="1", RUN_REASON="threshold-blocked", RUN_OUTCOME="success",
+            UPLOAD_OUTCOME="skipped", GITHUB_STEP_SUMMARY=str(summary_confirmed),
+            SUMMARY_MODE="verification-gate", SUMMARY_AST_SLICE_MODE="off", SUMMARY_TESTED_SHA=self.sha,
+            SUMMARY_EVIDENCE_BASIS=vg_out["verification-evidence-basis"],
+            SUMMARY_VERIFICATION_TOTAL=vg_out["verification-total-active"],
+            SUMMARY_VERIFICATION_BACKED=vg_out["verification-verified-backed"],
+            SUMMARY_VERIFICATION_UNVERIFIED=vg_out["verification-unverified-denominator"],
+        )
+        self.assertEqual(res_c.returncode, 1)
+        md_c = summary_confirmed.read_text(encoding="utf-8")
+        self.assertIn("v=differential_receipts;block=verified_or_maintainer_confirmed", md_c)
+
+        # Explicit min-evidence=confirmed keeps V on differential receipts while blocking on maintainer_confirmed_only.
+        vg_conf_only = self.run_mode(
+            "verification-gate", self.stub_document("verification-gate", findings=True, verdict="block"), 1,
+            INPUT_VERIFICATION_MIN_EVIDENCE="confirmed",
+            INPUT_VERIFICATION_ALLOW_MAINTAINER_CONFIRMED="true",
+        )
+        self.assertEqual(
+            vg_conf_only["verification-evidence-basis"],
+            "v=differential_receipts;block=maintainer_confirmed_only",
+        )
+        vg_target = self.run_mode(
+            "verification-gate", self.stub_document("verification-gate", findings=True, verdict="block"), 1,
+            INPUT_VERIFICATION_MIN_EVIDENCE="target",
+        )
+        self.assertEqual(
+            vg_target["verification-evidence-basis"],
+            "v=target_or_differential_receipts;block=verified_only",
+        )
+        if sys.version_info >= (3, 11):
+            policy = self.workspace / "vettalon.policy.toml"
+            policy.write_text(
+                'schema_version = 1\n[scan]\nfail_on = "none"\nallow_maintainer_confirmed = true\n',
+                encoding="utf-8",
+            )
+            scan_pol_doc, scan_pol_audit = self.ast_scan_pair(findings=True, total_units=0, evaluated=0)
+            scan_pol_out = self.run_mode(
+                "scan", scan_pol_doc, 0, INPUT_POLICY=policy.name,
+                STUB_HELP="    --policy <PATH>", STUB_AUDIT=json.dumps(scan_pol_audit),
+            )
+            self.assertEqual(scan_pol_out["verification-evidence-basis"], "policy_defined")
+            vg_pol_out = self.run_mode(
+                "verification-gate", self.stub_document("verification-gate", findings=True, verdict="block"), 1,
+                INPUT_POLICY=policy.name, STUB_HELP="    --policy <PATH>",
+            )
+            self.assertEqual(vg_pol_out["verification-evidence-basis"], "policy_defined")
+
+        # Unavailable baseline renders both N/V/U and evidence policy as unavailable.
+        summary_unavail = self.root / "summary-unavail.md"
+        res_u = self.run_action(
+            "--finish", RUN_CODE="2", RUN_REASON="report-missing", RUN_OUTCOME="success",
+            UPLOAD_OUTCOME="skipped", GITHUB_STEP_SUMMARY=str(summary_unavail),
+            SUMMARY_MODE="deps-check", SUMMARY_AST_SLICE_MODE="off", SUMMARY_TESTED_SHA=self.sha,
+            SUMMARY_EVIDENCE_BASIS="unavailable",
+        )
+        self.assertEqual(res_u.returncode, 2)
+        md_u = summary_unavail.read_text(encoding="utf-8")
+        self.assertIn("| VerifiedGate (`N = V + U`) | `unavailable` |", md_u)
+        self.assertIn(
+            "| VerifiedGate Evidence & Blocking Policy | `unavailable` (`static_ast_evidence` excluded from `V`) |",
+            md_u,
+        )
+
+        summary_zero = self.root / "summary-zero.md"
+        res_z = self.run_action(
+            "--finish", RUN_CODE="0", RUN_REASON="passed", RUN_OUTCOME="success",
+            UPLOAD_OUTCOME="skipped", GITHUB_STEP_SUMMARY=str(summary_zero),
+            SUMMARY_MODE="scan", SUMMARY_AST_SLICE_MODE="shadow", SUMMARY_TESTED_SHA=self.sha,
+            SUMMARY_VERIFICATION_TOTAL="0", SUMMARY_VERIFICATION_BACKED="0",
+            SUMMARY_VERIFICATION_UNVERIFIED="0",
+        )
+        self.assertEqual(res_z.returncode, 0)
+        md_z = summary_zero.read_text(encoding="utf-8")
+        self.assertIn("N=0, V=0, U=0", md_z)
+        self.assertIn("N/A", md_z)
+
+        # Unwritable GITHUB_STEP_SUMMARY emits warning without changing primary verdict.
+        unwritable = self.root / "missing-summary-dir" / "summary.md"
+        res_w = self.run_action(
+            "--finish", RUN_CODE="1", RUN_REASON="threshold-blocked", RUN_OUTCOME="success",
+            UPLOAD_OUTCOME="skipped", GITHUB_STEP_SUMMARY=str(unwritable),
+            SUMMARY_MODE="scan", SUMMARY_AST_SLICE_MODE="off", SUMMARY_TESTED_SHA=self.sha,
+        )
+        self.assertEqual(res_w.returncode, 1)
+        self.assertEqual(self.get_outputs(), {"exit-code": "1", "exit-reason": "threshold-blocked"})
+        self.assertIn("::warning::Could not write the Vettalon job summary.", res_w.stdout)
+
+    def test_org_policy_remains_fail_closed_with_ast_slice_enabled(self):
+        policy = self.workspace / "org.toml"
+        policy.write_text("version = 1", encoding="utf-8")
+        res = self.run_action(
+            "--preflight", INPUT_MODE="scan", INPUT_AST_SLICE_MODE="shadow",
+            INPUT_ORG_POLICY=policy.name,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(self.get_outputs()["exit-reason"], "org-policy-unavailable")
+        self.assertEqual(self.calls(), [])
+
+    def test_per_finding_verification_gate_completeness_and_reconciliation(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        # Both scan and verification-gate must reject all-missing, partial-missing,
+        # and positive V without valid non-static trust_tier (R2-H1).
+        for mode in ("scan", "verification-gate"):
+            with self.subTest(mode=mode, case="all-missing"):
+                if mode == "scan":
+                    doc, audit = self.ast_scan_pair(findings=True, total_units=0, evaluated=0)
+                    del doc["runs"][0]["results"][0]["properties"]["vettalon"]
+                    doc["runs"][0]["properties"]["vettalon"]["verification_gate"].update(
+                        verified_backed_count=1, unverified_denominator=0,
+                    )
+                    out = self.run_mode(
+                        "scan", doc, 0, INPUT_FAIL_ON="none", INPUT_UPLOAD_SARIF="true",
+                        STUB_VERSION="vettalon 0.15.0", STUB_AUDIT=json.dumps(audit),
+                    )
+                else:
+                    doc = self.stub_document("verification-gate", findings=True, verdict="block")
+                    del doc["runs"][0]["results"][0]["properties"]["vettalon"]
+                    out = self.run_mode("verification-gate", doc, 1, INPUT_UPLOAD_SARIF="true")
+                self.assert_conflict(out, 0 if mode == "scan" else 1)
+                self.assertNotIn("verification-verified-backed", out)
+
+            with self.subTest(mode=mode, case="partial-missing"):
+                if mode == "scan":
+                    doc, audit = self.ast_scan_pair(findings=True, total_units=0, evaluated=0)
+                    second = json.loads(json.dumps(doc["runs"][0]["results"][0]))
+                    second["partialFingerprints"]["vettalonRootCause/v1"] = "fp-2"
+                    del second["properties"]["vettalon"]
+                    doc["runs"][0]["results"].append(second)
+                    doc["runs"][0]["properties"]["vettalon"]["verification_gate"].update(
+                        total_active_findings=2, verified_backed_count=0, unverified_denominator=2,
+                    )
+                    f2 = json.loads(json.dumps(audit["findings"][0]))
+                    f2["root_fingerprint"] = "fp-2"
+                    audit["findings"].append(f2)
+                    audit["summary"]["total_findings"] = 2
+                    audit["summary"]["by_severity"]["high"] = 2
+                    out = self.run_mode(
+                        "scan", doc, 0, INPUT_FAIL_ON="none", INPUT_UPLOAD_SARIF="true",
+                        STUB_VERSION="vettalon 0.15.0", STUB_AUDIT=json.dumps(audit),
+                    )
+                else:
+                    doc = self.stub_document("verification-gate", findings=True, verdict="block")
+                    second = json.loads(json.dumps(doc["runs"][0]["results"][0]))
+                    del second["properties"]["vettalon"]
+                    doc["runs"][0]["results"].append(second)
+                    doc["runs"][0]["properties"]["vettalon"]["verification_gate"].update(
+                        total_active_findings=2, verified_backed_count=1, unverified_denominator=1,
+                        maintainer_confirmed_count=1,
+                    )
+                    out = self.run_mode("verification-gate", doc, 1, INPUT_UPLOAD_SARIF="true")
+                self.assert_conflict(out, 0 if mode == "scan" else 1)
+
+            with self.subTest(mode=mode, case="positive-v-missing-trust-tier"):
+                if mode == "scan":
+                    doc, audit = self.ast_scan_pair(findings=True, total_units=0, evaluated=0)
+                    doc["runs"][0]["results"][0]["properties"]["vettalon"] = {
+                        "verified_backed": True, "maintainer_confirmed": False,
+                    }
+                    doc["runs"][0]["properties"]["vettalon"]["verification_gate"].update(
+                        verified_backed_count=1, unverified_denominator=0,
+                    )
+                    out = self.run_mode(
+                        "scan", doc, 0, INPUT_FAIL_ON="none", INPUT_UPLOAD_SARIF="true",
+                        STUB_VERSION="vettalon 0.15.0", STUB_AUDIT=json.dumps(audit),
+                    )
+                else:
+                    doc = self.stub_document("verification-gate", findings=True, verdict="block")
+                    del doc["runs"][0]["results"][0]["properties"]["vettalon"]["trust_tier"]
+                    out = self.run_mode("verification-gate", doc, 1, INPUT_UPLOAD_SARIF="true")
+                self.assert_conflict(out, 0 if mode == "scan" else 1)
+
+            with self.subTest(mode=mode, case="genuine-n-zero"):
+                if mode == "scan":
+                    doc, audit = self.ast_scan_pair(findings=False, total_units=0, evaluated=0)
+                    out = self.run_mode(
+                        "scan", doc, 0, INPUT_FAIL_ON="none", STUB_VERSION="vettalon 0.15.0",
+                        STUB_AUDIT=json.dumps(audit),
+                    )
+                else:
+                    doc = self.stub_document("verification-gate", findings=False, verdict="pass")
+                    out = self.run_mode("verification-gate", doc, 0)
+                self.assertEqual(out["exit-code"], "0")
+                self.assertEqual(out["verification-total-active"], "0")
+                self.assertEqual(out["verification-verified-backed"], "0")
+                self.assertEqual(out["verification-unverified-denominator"], "0")
+
+        # Maintainer-confirmed finding without execution receipt stays distinct from V (N=2, V=1, U=1, confirmed=1).
+        doc, audit = self.ast_scan_pair(
+            findings=True, total_units=2, evaluated=2,
+            by_finding={
+                "semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"},
+                "semgrep-fixture-2": {"evidence_kind": "static_ast_evidence", "status": "evaluated"},
+            },
+        )
+        doc["runs"][0]["results"][0]["properties"]["vettalon"] = {
+            "verified_backed": False, "maintainer_confirmed": True, "trust_tier": "maintainer_confirmed",
+        }
+        second = json.loads(json.dumps(doc["runs"][0]["results"][0]))
+        second["partialFingerprints"]["vettalonRootCause/v1"] = "fp-diff"
+        second["properties"]["vettalon"] = {
+            "verified_backed": True, "maintainer_confirmed": False, "trust_tier": "differential_verified",
+        }
+        doc["runs"][0]["results"].append(second)
+        doc["runs"][0]["properties"]["vettalon"]["verification_gate"].update(
+            total_active_findings=2, verified_backed_count=1, unverified_denominator=1,
+            maintainer_confirmed_count=1,
+        )
+        f2 = json.loads(json.dumps(audit["findings"][0]))
+        f2["id"] = "semgrep-fixture-2"
+        f2["root_fingerprint"] = "fp-diff"
+        audit["findings"].append(f2)
+        audit["summary"]["total_findings"] = 2
+        audit["summary"]["by_severity"]["high"] = 2
+        mixed = self.run_mode(
+            "scan", doc, 0, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        self.assertEqual(mixed["exit-code"], "0")
+        self.assertEqual(mixed["verification-total-active"], "2")
+        self.assertEqual(mixed["verification-verified-backed"], "1")
+        self.assertEqual(mixed["verification-unverified-denominator"], "1")
+        self.assertEqual(mixed["verification-maintainer-confirmed"], "1")
+
+    def test_symlinked_project_root_omits_bounded_locations_in_diagnostics_and_summary(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        real_parent = self.workspace / "real_parent_dir"
+        real_sub = real_parent / "real_target_proj"
+        real_sub.mkdir(parents=True)
+        (real_sub / "target_app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        (self.workspace / "proj_symlink").symlink_to(real_sub, target_is_directory=True)
+        (self.workspace / "parent_symlink").symlink_to(real_parent, target_is_directory=True)
+
+        doc, audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence",
+                "status": "evaluated",
+                "chain": [{"path": "target_app.ts", "line": 77}],
+            }},
+        )
+        for label, input_path in (
+            ("symlinked-root", "proj_symlink"),
+            ("symlinked-parent", "parent_symlink/real_target_proj"),
+        ):
+            with self.subTest(label=label, input_path=input_path):
+                out = self.run_mode(
+                    "scan", doc, 0,
+                    INPUT_PATH=input_path, INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow",
+                    GITHUB_RUN_ID="sym88", GITHUB_RUN_ATTEMPT="1",
+                    STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+                )
+                self.assertEqual(out["exit-code"], "0")
+                diag_text = Path(out["ast-slice-diagnostics-file"]).read_text(encoding="utf-8")
+                diag_json = json.loads(diag_text)
+                self.assertEqual(diag_json["bounded_locations"], [])
+                self.assertNotIn("77", json.dumps(diag_json["bounded_locations"]))
+                for forbidden in ("proj_symlink", "parent_symlink", "real_parent_dir",
+                                  "real_target_proj", "target_app.ts"):
+                    self.assertNotIn(forbidden, diag_text)
+
+                summary_path = self.root / f"summary-{label}.md"
+                fin = self.run_action(
+                    "--finish", RUN_CODE="0", RUN_REASON="passed", RUN_OUTCOME="success",
+                    UPLOAD_OUTCOME="skipped", GITHUB_STEP_SUMMARY=str(summary_path),
+                    GITHUB_RUN_ID="sym88", GITHUB_RUN_ATTEMPT="1",
+                    SUMMARY_MODE="scan", SUMMARY_AST_SLICE_MODE="shadow", SUMMARY_TESTED_SHA=self.sha,
+                    SUMMARY_DIAGNOSTICS_FILE=out["ast-slice-diagnostics-file"],
+                    SUMMARY_INVOCATION_ID=out["ast-slice-invocation-id"],
+                    SUMMARY_EVIDENCE_BASIS=out["verification-evidence-basis"],
+                    SUMMARY_VERIFICATION_TOTAL=out["verification-total-active"],
+                    SUMMARY_VERIFICATION_BACKED=out["verification-verified-backed"],
+                    SUMMARY_VERIFICATION_UNVERIFIED=out["verification-unverified-denominator"],
+                )
+                self.assertEqual(fin.returncode, 0)
+                md = summary_path.read_text(encoding="utf-8")
+                self.assertNotIn("AST Slice Location", md)
+                for forbidden in ("proj_symlink", "parent_symlink", "real_parent_dir",
+                                  "real_target_proj", "target_app.ts", "`77`"):
+                    self.assertNotIn(forbidden, md)
+
+        # R3-M4: deterministic test when invocation_id legitimately contains "77".
+        import sarif_report as sr
+        with patch.object(sr.secrets, "token_hex", return_value="0077aabbccddeeff"):
+            det_path, det_id = sr.write_ast_diagnostics(
+                str(self.root),
+                mode="scan",
+                ast_slice_mode="shadow",
+                tested_sha=self.sha,
+                raw_exit_code=0,
+                effective_exit_code=0,
+                exit_reason="passed",
+                gate_counts=None,
+                evidence_basis="unavailable",
+                ast_summary={"total_units": 1, "evaluated": 1, "skipped": 0, "incomplete": 0, "incomplete_reasons": {}},
+                bounded_locations=[],
+            )
+        self.assertEqual(det_id, "0077aabbccddeeff")
+        det_json = json.loads(Path(det_path).read_text(encoding="utf-8"))
+        self.assertEqual(det_json["invocation_id"], "0077aabbccddeeff")
+        self.assertEqual(det_json["bounded_locations"], [])
+        self.assertNotIn("77", json.dumps(det_json["bounded_locations"]))
+
+    def test_sarif_file_and_scan_path_boundaries_fail_closed(self):
+        outside_root = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_root.cleanup)
+        outside = Path(outside_root.name).resolve()
+        outside_dir = outside / "escape-dir"
+        outside_dir.mkdir()
+        (self.workspace / "escape-dir-link").symlink_to(outside_dir, target_is_directory=True)
+        (self.workspace / "escape-file-link.sarif").symlink_to(outside_dir / "target.sarif")
+
+        # H-01: sarif-file must stay within GITHUB_WORKSPACE or RUNNER_TEMP.
+        for bad_sarif in (
+            "../../outside/evil.sarif",
+            str(outside_dir / "evil.sarif"),
+            "escape-dir-link/evil.sarif",
+            "escape-file-link.sarif",
+            self.project.name,
+            "",
+            "bad\nline.sarif",
+        ):
+            with self.subTest(bad_sarif=bad_sarif):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_SARIF_FILE=bad_sarif)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(self.get_outputs()["exit-reason"], "invalid-input")
+                self.assertEqual(self.calls(), [])
+        for good_sarif in ("vettalon.sarif", str(self.root / "in-runner-temp.sarif")):
+            with self.subTest(good_sarif=good_sarif):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_SARIF_FILE=good_sarif)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+        # H-01: scan mode path must resolve inside GITHUB_WORKSPACE.
+        for bad_path in (str(outside_dir), "../outside", "escape-dir-link"):
+            with self.subTest(bad_path=bad_path):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_PATH=bad_path)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(self.get_outputs()["exit-reason"], "invalid-input")
+                self.assertEqual(self.calls(), [])
+
+    def test_gate_validation_flag_injection_and_install_scanners_boolean(self):
+        # M-02 & R3-M3: reject leading '-', missing count, count>=0, verified-only:info, and invalid syntax.
+        for bad_gate in (
+            "--fail-on=none",
+            "-v",
+            "severity>=high -x",
+            "severity>=high --profile=deep",
+            "unknown_token count>0",
+            "severity>=high",
+            "severity>=high count>=0",
+            "verified-only:info",
+            "verified-only:med",
+            "verified-only:informational",
+            "verified-only:high count>0",
+            "status= count>0",
+            "status=refuted count>0",
+        ):
+            with self.subTest(bad_gate=bad_gate):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_GATES=bad_gate)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(self.get_outputs()["exit-reason"], "invalid-input")
+                self.assertEqual(self.calls(), [])
+        # R3-M3 / R4: accept case-insensitive CLI aliases (sev>=, med, informational, needs-human, cross-family).
+        for good_gate in (
+            "sev>=high count>0",
+            "sev>=med count>0",
+            "severity>=informational count>0",
+            "SEV>=MED count>0",
+            "severity>=INFORMATIONAL count>0",
+            "severity>=HIGH status=confirmed,needs-human cross-family count>=1",
+            "severity>=critical status=confirmed,needs_human cross_family count>=1\nverified-only:high\n",
+            "VERIFIED-ONLY",
+            "verified-only:CRITICAL",
+        ):
+            with self.subTest(good_gate=good_gate):
+                res_ok = self.run_action("--preflight", INPUT_MODE="scan", INPUT_GATES=good_gate)
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+        # M-04: validate install-scanners strictly as boolean (case-insensitive).
+        for bad_bool in ("yes", "1", "ture", " true ", ""):
+            with self.subTest(bad_bool=bad_bool):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_INSTALL_SCANNERS=bad_bool)
+                self.assertEqual(res.returncode, 2)
+                self.assertEqual(self.get_outputs()["exit-reason"], "invalid-input")
+                self.assertEqual(self.calls(), [])
+        for good_bool in ("true", "false", "TRUE", "False"):
+            with self.subTest(good_bool=good_bool):
+                res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_INSTALL_SCANNERS=good_bool)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+        # M-04: README examples pinned to v1.2.0 SHA (no stale v1.1.0 SHA).
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("dea1fe4513501291bf5b511ce937c09a1abc9e0b", readme)
+        self.assertIn("20a54ba4fe2d2af492fef501d7302566194159fa # v1.2.0", readme)
+
+    def test_scan_custom_gate_zero_findings_and_verified_only_end_to_end(self):
+        # R3-M1: 0 findings + configured custom gate claiming failed=true + raw 1 must fail closed (result-conflict).
+        zero_doc = self.stub_document("scan", findings=False)
+        zero_audit = self.scan_audit(zero_doc)
+        zero_audit["summary"]["policy"] = [{"failed": True}]
+        self.output.unlink(missing_ok=True)
+        out_bad = self.run_mode(
+            "scan", zero_doc, 1,
+            INPUT_GATES="severity>=high count>0", INPUT_FAIL_ON="", INPUT_UPLOAD_SARIF="true",
+            STUB_AUDIT=json.dumps(zero_audit),
+        )
+        self.assert_conflict(out_bad, 1)
+        self.assertFalse(self.output.exists())
+
+        # Valid 0 findings + configured custom gate failed=false + raw 0 passes (including med & informational aliases).
+        zero_audit["summary"]["policy"] = [{"failed": False}, {"failed": False}]
+        out_ok = self.run_mode(
+            "scan", zero_doc, 0,
+            INPUT_GATES="sev>=med count>0\nseverity>=informational count>0", INPUT_FAIL_ON="",
+            STUB_AUDIT=json.dumps(zero_audit),
+        )
+        self.assertEqual(out_ok["exit-code"], "0")
+        self.assertIn("--gate=sev>=med count>0", self.calls()[-1])
+        self.assertIn("--gate=severity>=informational count>0", self.calls()[-1])
+
+        # Valid needs_human finding (> 0 findings, 0 default by_severity) can still be blocked by custom gate.
+        nh_doc = self.stub_document("scan", findings=True)
+        nh_doc["runs"][0]["results"][0]["properties"]["vettalon.status"] = "needs_human"
+        nh_audit = self.scan_audit(nh_doc)
+        nh_audit["summary"]["by_severity"]["high"] = 0
+        nh_audit["summary"]["needs_human_by_severity"] = {
+            "info": 0, "low": 0, "medium": 0, "high": 1, "critical": 0,
+        }
+        nh_audit["summary"]["policy"] = [{"failed": True}]
+        out_nh = self.run_mode(
+            "scan", nh_doc, 1,
+            INPUT_GATES="severity>=HIGH status=needs-human count>0", INPUT_FAIL_ON="",
+            STUB_AUDIT=json.dumps(nh_audit),
+        )
+        self.assertEqual(out_nh["exit-code"], "1")
+        self.assertEqual(out_nh["exit-reason"], "threshold-blocked")
+
+        # R3-M2: standalone verified-only and mixed normal + verified-only (pass, block, incomplete) through run & finish.
+        def make_verified_scan(gate_verdict, *, policy_entries=None, findings=True):
+            doc, audit = self.ast_scan_pair(findings=findings, total_units=0, evaluated=0)
+            gate = doc["runs"][0]["properties"]["vettalon"]["verification_gate"]
+            gate["gate_verdict"] = gate_verdict
+            if gate_verdict == "incomplete":
+                gate["incomplete_reasons"] = ["receipt:missing"]
+            elif findings and gate_verdict == "block":
+                doc["runs"][0]["results"][0]["properties"]["vettalon"] = {
+                    "verified_backed": True, "maintainer_confirmed": False, "trust_tier": "differential_verified",
+                }
+                gate.update(verified_backed_count=1, unverified_denominator=0)
+            if policy_entries is not None:
+                audit["summary"]["policy"] = policy_entries
+            return doc, audit
+
+        for label, gates_in, verdict_str, policy_entries, raw, exp_code, exp_reason in (
+            ("standalone-pass", "verified-only:high", "pass", [], 0, 0, "passed"),
+            ("standalone-block", "verified-only:high", "block", [], 1, 1, "threshold-blocked"),
+            ("standalone-incomplete", "verified-only:high", "incomplete", [], 2, 2, "result-conflict"),
+            ("mixed-pass", "severity>=critical count>0\nverified-only:high", "pass", [{"failed": False}], 0, 0, "passed"),
+            ("mixed-normal-block", "severity>=high count>0\nverified-only:high", "pass", [{"failed": True}], 1, 1, "threshold-blocked"),
+            ("mixed-verified-block", "severity>=critical count>0\nverified-only:high", "block", [{"failed": False}], 1, 1, "threshold-blocked"),
+            ("mixed-incomplete", "severity>=critical count>0\nverified-only:high", "incomplete", [{"failed": False}], 2, 2, "result-conflict"),
+        ):
+            with self.subTest(case=label):
+                doc, audit = make_verified_scan(verdict_str, policy_entries=policy_entries, findings=True)
+                self.assertEqual(
+                    self.run_action("--preflight", INPUT_MODE="scan", INPUT_GATES=gates_in).returncode, 0,
+                )
+                out = self.run_mode(
+                    "scan", doc, raw,
+                    INPUT_GATES=gates_in, INPUT_FAIL_ON="", INPUT_UPLOAD_SARIF="true",
+                    STUB_VERSION="vettalon 0.15.0", STUB_AUDIT=json.dumps(audit),
+                )
+                self.assertEqual(out["exit-code"], str(exp_code))
+                self.assertEqual(out["exit-reason"], exp_reason)
+                self.assertEqual(out["verification-evidence-basis"], "policy_defined" if exp_code != 2 else "unavailable")
+                if exp_code == 2:
+                    self.assertNotIn("upload-file", out)
+                    fin = self.run_action(
+                        "--finish", RUN_CODE="2", RUN_REASON=exp_reason, RUN_OUTCOME="success",
+                        UPLOAD_OUTCOME="skipped",
+                    )
+                else:
+                    upload_path = out["upload-file"]
+                    fin = self.run_action(
+                        "--finish", RUN_CODE=str(exp_code), RUN_REASON=exp_reason, RUN_OUTCOME="success",
+                        UPLOAD_OUTCOME="success", UPLOAD_FILE=upload_path,
+                    )
+                self.assertEqual(fin.returncode, exp_code)
+                self.assertEqual(self.get_outputs()["exit-reason"], exp_reason)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "requires tomllib")
+    def test_zero_findings_policy_cannot_block_scan_or_toolchain(self):
+        # M-03: 0 active findings with unresolved policy threshold must reject raw exit 1.
+        policy = self.workspace / "vettalon.policy.toml"
+        policy.write_text("schema_version = 1\n", encoding="utf-8")
+        common = {
+            "INPUT_POLICY": policy.name,
+            "STUB_HELP": "  -p, --policy <PATH>",
+            "INPUT_UPLOAD_SARIF": "true",
+        }
+        for mode in ("scan", "toolchain"):
+            with self.subTest(mode=mode):
+                self.output.unlink(missing_ok=True)
+                doc = self.stub_document(mode, findings=False)
+                out = self.run_mode(mode, doc, 1, **common)
+                self.assert_conflict(out, 1)
+                self.assertFalse(self.output.exists())
+
+    def test_install_vettalon_rejects_tar_slip_and_unexpected_members(self):
+        # M-01: inspect tar members before extraction and reject unsafe archives.
+        serve_dir = self.root / "release-assets"
+        serve_dir.mkdir()
+        script_bytes = b"#!/bin/sh\necho vettalon 0.15.0\n"
+
+        class QuietHandler(SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(serve_dir), **kwargs)
+
+            def log_message(self, format, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        asset = "vettalon-linux-x64.tar.gz"
+        tar_path = serve_dir / asset
+        sha_path = serve_dir / f"{asset}.sha256"
+
+        def write_archive(builder):
+            with tarfile.open(tar_path, "w:gz") as tf:
+                builder(tf)
+            digest = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+            sha_path.write_text(f"{digest}  {asset}\n", encoding="utf-8")
+
+        def add_regular(tf, name, data, mode=0o755):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(data))
+
+        def run_installer():
+            gh_path = self.root / "gh-path"
+            gh_path.unlink(missing_ok=True)
+            return subprocess.run(
+                [which("bash"), str(SCRIPTS / "install-vettalon.sh")],
+                env={
+                    **os.environ,
+                    "RUNNER_OS": "Linux",
+                    "RUNNER_ARCH": "X64",
+                    "RUNNER_TEMP": str(self.root),
+                    "GITHUB_PATH": str(gh_path),
+                    "VETTALON_VERSION": "v0.15.0",
+                    "VETTALON_INSTALL_METHOD": "release",
+                    "VETTALON_DOWNLOAD_BASE": f"http://127.0.0.1:{port}",
+                },
+                capture_output=True, text=True,
+            )
+
+        # Valid release archive succeeds.
+        write_archive(lambda tf: (
+            add_regular(tf, "vettalon", script_bytes, 0o755),
+            add_regular(tf, "LICENSE", b"Apache-2.0\n", 0o644),
+            add_regular(tf, "README.md", b"# Vettalon\n", 0o644),
+        ))
+        ok = run_installer()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # Malicious tarballs must all fail closed before extraction.
+        def build_symlink(tf):
+            add_regular(tf, "vettalon", script_bytes, 0o755)
+            sym = tarfile.TarInfo(name="LICENSE")
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "/etc/passwd"
+            tf.addfile(sym)
+
+        def build_hardlink(tf):
+            add_regular(tf, "vettalon", script_bytes, 0o755)
+            hl = tarfile.TarInfo(name="NOTICE")
+            hl.type = tarfile.LNKTYPE
+            hl.linkname = "vettalon"
+            tf.addfile(hl)
+
+        bad_cases = (
+            ("parent-traversal", lambda tf: (
+                add_regular(tf, "vettalon", script_bytes),
+                add_regular(tf, "../escaped.txt", b"boom"),
+            )),
+            ("absolute-path", lambda tf: (
+                add_regular(tf, "vettalon", script_bytes),
+                add_regular(tf, "/tmp/abs-evil.txt", b"boom"),
+            )),
+            ("symlink-member", build_symlink),
+            ("hardlink-member", build_hardlink),
+            ("unexpected-member", lambda tf: (
+                add_regular(tf, "vettalon", script_bytes),
+                add_regular(tf, "payload.sh", b"#!/bin/sh\necho evil\n"),
+            )),
+        )
+        for label, builder in bad_cases:
+            with self.subTest(case=label):
+                write_archive(builder)
+                bad = run_installer()
+                self.assertNotEqual(bad.returncode, 0, f"{label} should have been rejected")
+                self.assertFalse((self.root / "escaped.txt").exists())
+
+    def test_secret_redaction_in_upload_projection_and_failure_diagnostics(self):
+        # Legal H1 & M4: deterministic secret redaction in uploaded SARIF messages and stderr failure logs.
+        tokens = (
+            "ghp_1234567890abcdef1234567890abcdef",
+            "gho_1234567890abcdef1234567890abcdef",
+            "ghu_1234567890abcdef1234567890abcdef",
+            "ghs_1234567890abcdef1234567890abcdef",
+            "github_pat_11AABBCCDD001122334455_abcdef0123456789",
+            "sk-live-secret1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe",
+            "xai-secretkey1234567890abcdef",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "Bearer abc",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----",
+        )
+        for token in tokens:
+            with self.subTest(token=token[:16]):
+                redacted = redact_secrets(f"leaked {token} in scan")
+                self.assertNotIn(token, redacted)
+                self.assertIn("[REDACTED]", redacted)
+        for header_text, secret_val in (
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("authorization: Token xyz", "xyz"),
+            ("Authorization: Bearer abc", "abc"),
+        ):
+            with self.subTest(header=header_text):
+                redacted = redact_secrets(f"header {header_text}")
+                self.assertNotIn(secret_val, redacted)
+                self.assertIn("[REDACTED]", redacted)
+        for assignment, secret_val in (
+            ("password=SuperSecretValue123", "SuperSecretValue123"),
+            ("Password=1", "=1"),
+            ("passwd=ab", "=ab"),
+            ("token: my_runtime_token_999", "my_runtime_token_999"),
+            ("token=xy", "=xy"),
+            ("API_KEY=z9", "=z9"),
+            ("access_token=tk1", "tk1"),
+            ("client_secret=cs2", "cs2"),
+            ("private_key=pk3", "pk3"),
+            ('secret="quoted_secret_val"', "quoted_secret_val"),
+            ("api_key='single_quoted_key'", "single_quoted_key"),
+        ):
+            with self.subTest(assignment=assignment):
+                redacted = redact_secrets(f"config {assignment} ok")
+                self.assertNotIn(secret_val, redacted)
+                self.assertIn("[REDACTED]", redacted)
+
+        # Negative tests: valid rule IDs, paths, and normal prose must NOT be corrupted.
+        benign = "Rule generic-api-key in src/auth/token.ts: Detected calls to child_process from argument"
+        self.assertEqual(redact_secrets(benign), benign)
+
+        # Upload projection redacts secrets in result/relatedLocation message text, markdown, and arguments,
+        # preserves safe numeric/enum AST slice denominator (including filtered_out_by_ast_slice),
+        # and strips private properties, snippets, and paths.
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        doc, audit = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence", "status": "evaluated",
+                "chain": [{"path": "app.ts", "line": 3}],
+            }},
+        )
+        doc["runs"][0]["properties"]["vettalon"]["ast_slice"]["filtered_out_by_ast_slice"] = 0
+        audit["ast_slice"]["filtered_out_by_ast_slice"] = 0
+        doc["runs"][0]["results"][0]["message"] = {
+            "text": "Found token ghp_1234567890abcdef1234567890abcdef with api_key=TopSecret9999 in generic-api-key",
+            "markdown": "Header `Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig` and AKIAIOSFODNN7EXAMPLE",
+            "arguments": [
+                "Authorization: Basic dXNlcjpwYXNz",
+                "token=xy",
+                "Bearer abc",
+                "benign-arg",
+            ],
+        }
+        doc["runs"][0]["results"][0]["relatedLocations"][0]["message"] = {
+            "text": "See sk-live-secret1234567890abcdef",
+            "arguments": ["authorization: Token xyz", "API_KEY=shortkey"],
+        }
+        doc["runs"][0]["results"][0]["properties"]["vettalon_ast_slice"]["chain"] = [
+            {"path": "/private/host/secret.ts", "line": 3, "symbol": "exec"},
+        ]
+        doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["snippet"] = {
+            "text": "const k = 'AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe';",
+        }
+
+        outputs = self.run_mode(
+            "scan", doc, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit),
+        )
+        self.assertEqual(outputs["exit-code"], "0")
+        self.assertEqual(outputs["filtered-out-by-ast-slice"], "0")
+        projected_text = Path(outputs["upload-file"]).read_text(encoding="utf-8")
+        for leaked in (
+            "ghp_1234567890abcdef1234567890abcdef",
+            "TopSecret9999",
+            "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "AKIAIOSFODNN7EXAMPLE",
+            "sk-live-secret1234567890abcdef",
+            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe",
+            "dXNlcjpwYXNz",
+            "token=xy",
+            "Bearer abc",
+            "Token xyz",
+            "shortkey",
+            "/private/host/secret.ts",
+            "vettalon_ast_slice",
+        ):
+            self.assertNotIn(leaked, projected_text)
+        projected_run = json.loads(projected_text)["runs"][0]
+        self.assertEqual(projected_run["results"][0]["ruleId"], "ST005")
+        self.assertIn("generic-api-key", projected_run["results"][0]["message"]["text"])
+        self.assertIn("[REDACTED]", projected_run["results"][0]["message"]["text"])
+        self.assertIn("[REDACTED]", projected_run["results"][0]["message"]["markdown"])
+        self.assertEqual(projected_run["results"][0]["message"]["arguments"][-1], "benign-arg")
+        self.assertIn("[REDACTED]", projected_run["results"][0]["message"]["arguments"][0])
+        self.assertIn("[REDACTED]", projected_run["results"][0]["relatedLocations"][0]["message"]["arguments"][0])
+        self.assertEqual(
+            projected_run["properties"]["vettalon"]["ast_slice"],
+            {
+                "total_units": 1, "evaluated": 1, "skipped": 0, "incomplete": 0,
+                "filtered_out_by_ast_slice": 0, "incomplete_reasons": {},
+            },
+        )
+
+        # Non-zero numeric filtered_out_by_ast_slice from CLI is accurately preserved.
+        doc_nz, audit_nz = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"}},
+        )
+        doc_nz["runs"][0]["properties"]["vettalon"]["ast_slice"]["filtered_out_by_ast_slice"] = 2
+        audit_nz["ast_slice"]["filtered_out_by_ast_slice"] = 2
+        out_nz = self.run_mode(
+            "scan", doc_nz, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_nz),
+        )
+        self.assertEqual(out_nz["filtered-out-by-ast-slice"], "2")
+        proj_nz = json.loads(Path(out_nz["upload-file"]).read_text(encoding="utf-8"))["runs"][0]
+        self.assertEqual(proj_nz["properties"]["vettalon"]["ast_slice"]["filtered_out_by_ast_slice"], 2)
+
+        # Legal M4 & R6-H1: failure diagnostic excerpts printed to stderr must redact suspected secrets
+        # including short tokens, Authorization headers, and full multiline PEM private key blocks.
+        diag_log = (
+            "error: auth failed with ghp_1234567890abcdef1234567890abcdef "
+            "and Bearer abc and Authorization: Basic dXNlcjpwYXNz and api_key=xy\n"
+            "error: bad key -----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEAPemBodyLineOne111111111111\n"
+            "error: MIIEowIBAAKCAQEAPemBodyLineTwo222222222222\n"
+            "-----END RSA PRIVATE KEY-----\n"
+            "error: standalone pem below\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFStandaloneBodyLine\n"
+            "-----END PRIVATE KEY-----\n"
+        )
+        res_fail = self.run_action(INPUT_MODE="deps-check", STUB_EXIT="2", STUB_DIAGNOSTICS=diag_log)
+        for leaked in (
+            "ghp_1234567890abcdef1234567890abcdef",
+            "Bearer abc",
+            "dXNlcjpwYXNz",
+            "api_key=xy",
+            "BEGIN RSA PRIVATE KEY",
+            "END RSA PRIVATE KEY",
+            "PemBodyLineOne111111111111",
+            "PemBodyLineTwo222222222222",
+            "BEGIN PRIVATE KEY",
+            "END PRIVATE KEY",
+            "StandaloneBodyLine",
+        ):
+            self.assertNotIn(leaked, res_fail.stderr)
+        self.assertIn("[REDACTED]", res_fail.stderr)
+
+        # Legal M1/L5/M3 & R6-M2/L1: NOTICE, honest network/pre-install docs, and consistent filtered-out wording.
+        notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
+        self.assertIn("Copyright 2026 Dudu Technology Ltd.", notice)
+        self.assertIn("LGPL-2.1", notice)
+        self.assertIn("MIT", notice)
+        self.assertIn("NOT bundled", notice)
+        action_text = (ROOT / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("no network during the scan itself", action_text)
+        self.assertIn("still installs the configured vettalon CLI version", action_text)
+        self.assertIn("Uses the explicit numeric CLI summary value when present", action_text)
+        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("always runs `scripts/install-vettalon.sh`", readme_text)
+        self.assertIn("Uses the explicit numeric CLI summary value when present", readme_text)
+
+    def test_ast_slice_summary_bounds_and_incomplete_reason_sum_fail_closed(self):
+        # R6-M1: reject counts > MAX_AST_SLICE_COUNT and mismatched incomplete_reasons sums.
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+        # Out-of-range total_units / evaluated (> 1_000_000) -> report-invalid, no upload.
+        doc_big, audit_big = self.ast_scan_pair(
+            findings=True, total_units=1_000_001, evaluated=1_000_001,
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"}},
+        )
+        out_big = self.run_mode(
+            "scan", doc_big, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_big),
+        )
+        self.assertEqual(out_big["exit-code"], "2")
+        self.assertEqual(out_big["exit-reason"], "report-invalid")
+        self.assertNotIn("upload-file", out_big)
+
+        # Out-of-range filtered_out_by_ast_slice (> 1_000_000) -> report-invalid, no upload.
+        doc_filt, audit_filt = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=1,
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "evaluated"}},
+        )
+        doc_filt["runs"][0]["properties"]["vettalon"]["ast_slice"]["filtered_out_by_ast_slice"] = 1_000_001
+        audit_filt["ast_slice"]["filtered_out_by_ast_slice"] = 1_000_001
+        out_filt = self.run_mode(
+            "scan", doc_filt, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_filt),
+        )
+        self.assertEqual(out_filt["exit-code"], "2")
+        self.assertEqual(out_filt["exit-reason"], "report-invalid")
+        self.assertNotIn("upload-file", out_filt)
+
+        # Mismatched incomplete_reasons sums (under-counted, over-counted, and collapsed-unknown mismatch).
+        for label, incomplete_cnt, reasons_map in (
+            ("under-counted", 2, {"parse_error": 1}),
+            ("over-counted", 1, {"parse_error": 2}),
+            ("unknown-collapsed-under", 3, {"custom_a": 1, "custom_b": 1}),
+        ):
+            with self.subTest(case=label):
+                doc_mm, audit_mm = self.ast_scan_pair(
+                    findings=True, total_units=incomplete_cnt, evaluated=0, incomplete=incomplete_cnt,
+                    incomplete_reasons=reasons_map,
+                    by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "incomplete"}},
+                )
+                out_mm = self.run_mode(
+                    "scan", doc_mm, 0,
+                    INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow", INPUT_UPLOAD_SARIF="true",
+                    STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_mm),
+                )
+                self.assert_conflict(out_mm, 0)
+                self.assertNotIn("upload-file", out_mm)
+
+        # Matching collapsed unknown reasons (1 + 1 == 2) succeeds cleanly in shadow mode.
+        doc_ok, audit_ok = self.ast_scan_pair(
+            findings=True, total_units=2, evaluated=0, incomplete=2,
+            incomplete_reasons={"custom_a": 1, "custom_b": 1},
+            by_finding={"semgrep-fixture-1": {"evidence_kind": "static_ast_evidence", "status": "incomplete"}},
+        )
+        out_ok = self.run_mode(
+            "scan", doc_ok, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="shadow", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_ok),
+        )
+        self.assertEqual(out_ok["exit-code"], "0")
+        proj_ok = json.loads(Path(out_ok["upload-file"]).read_text(encoding="utf-8"))["runs"][0]
+        self.assertEqual(
+            proj_ok["properties"]["vettalon"]["ast_slice"]["incomplete_reasons"],
+            {"unknown_reason": 2},
+        )
 
 
 if __name__ == "__main__":
