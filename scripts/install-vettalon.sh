@@ -5,10 +5,11 @@
 #   VETTALON_VERSION         "latest" (default) or a release tag such as v0.1.0
 #   VETTALON_INSTALL_METHOD  "release" (default) or "source"
 #   VETTALON_DOWNLOAD_BASE   optional: directory URL that holds the release
-#                            assets (overrides the GitHub release URL; used
-#                            for testing against a local server)
+#                            assets (overrides the GitHub release URL; intended
+#                            for controlled testing or internal mirrors only)
 #   VETTALON_REPO            optional: owner/name of the CLI repo
-#                            (default zhixuli0406/vettalon)
+#                            (default zhixuli0406/vettalon; override intended
+#                            for controlled testing or internal mirrors only)
 #   GITHUB_PATH              file the runner reads to extend PATH
 #   RUNNER_TEMP              scratch directory (falls back to mktemp)
 #
@@ -140,6 +141,57 @@ add_to_path() {
   fi
 }
 
+# Inspect tar members before extraction (anti-Tar-Slip) and extract only the
+# validated vettalon binary member.
+verify_and_extract_tarball() {
+  local archive="$1" extract="$2"
+  local entries details entry norm binary_member=""
+  entries="$(tar -tzf "$archive")" || die "cannot list archive $archive"
+  [[ -n "$entries" ]] || die "archive $archive is empty"
+
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    [[ "$entry" != /* && "$entry" != *\\* ]] || die "refusing archive with unsafe path '$entry'"
+    norm="${entry#./}"
+    [[ "$norm" != /* ]] || die "refusing archive with unsafe path '$entry'"
+    if [[ "$norm" == ".." || "$norm" == ../* || "$norm" == */.. || "$norm" == */../* ]]; then
+      die "refusing archive with parent traversal '$entry'"
+    fi
+    if [[ "$norm" == "." || -z "$norm" ]]; then
+      continue
+    fi
+    [[ "$norm" != */* ]] || die "refusing archive with unexpected nested path '$entry'"
+    case "$norm" in
+      vettalon)
+        [[ -z "$binary_member" ]] || die "refusing archive with duplicate vettalon member"
+        binary_member="$entry"
+        ;;
+      LICENSE | NOTICE | README.md) ;;
+      *) die "refusing archive with unexpected member '$entry'" ;;
+    esac
+  done <<< "$entries"
+
+  [[ -n "$binary_member" ]] || die "archive does not contain a 'vettalon' member"
+
+  details="$(tar -tvzf "$archive")" || die "cannot inspect archive member types for $archive"
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    case "${line:0:1}" in
+      - | d) ;;
+      *) die "refusing archive with non-regular member entry" ;;
+    esac
+    if [[ "$line" == *" -> "* || "$line" == *" link to "* ]]; then
+      die "refusing archive with symbolic or hard link member"
+    fi
+    if [[ "$line" =~ (^|[[:space:]])(\./)?vettalon$ && "${line:0:1}" != "-" ]]; then
+      die "refusing archive where 'vettalon' is not a regular file"
+    fi
+  done <<< "$details"
+
+  tar -xzf "$archive" -C "$extract" "$binary_member" || die "cannot extract vettalon from $archive"
+}
+
 # Returns 0 and leaves the binary in $bin_dir on success.
 # Returns 3 only when the server answers 404 for the tarball, meaning there
 # is no such release asset (caller may fall back to a source build).
@@ -181,7 +233,7 @@ install_from_release() {
   # step below checks its own status.
   local extract="$work/extract"
   mkdir -p "$extract" || die "cannot create $extract"
-  tar -xzf "$work/$asset" -C "$extract" || die "cannot extract $asset"
+  verify_and_extract_tarball "$work/$asset" "$extract" || die "cannot safely extract $asset"
   if [[ ! -f "$extract/vettalon" || -L "$extract/vettalon" ]]; then
     die "$asset does not contain a regular 'vettalon' file at its root"
   fi

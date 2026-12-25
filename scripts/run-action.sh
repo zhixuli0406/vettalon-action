@@ -37,7 +37,15 @@ case "${1:-}" in
     if [[ "${SCANNERS_OUTCOME:-}" == failure || "${INSTALL_OUTCOME:-}" == failure ]]; then
       code=2
       reason=install-failed
+    elif [[ -n "${RUN_OUTCOME:-}" && "${RUN_OUTCOME}" != success && "${RUN_OUTCOME}" != skipped ]]; then
+      code=2
+      if [[ -z "${RUN_REASON:-}" || "$reason" == passed || "$reason" == threshold-blocked ]]; then
+        reason=report-invalid
+      fi
     elif [[ "$code" != 2 && -n "${UPLOAD_FILE:-}" && "${UPLOAD_OUTCOME:-}" != success ]]; then
+      code=2
+      reason=upload-failed
+    elif [[ "${UPLOAD_OUTCOME:-}" == failure || "${UPLOAD_OUTCOME:-}" == cancelled ]]; then
       code=2
       reason=upload-failed
     fi
@@ -45,6 +53,12 @@ case "${1:-}" in
     if [[ -n "${UPLOAD_FILE:-}" ]] &&
        ! { rm -f -- "$UPLOAD_FILE" && rmdir -- "${UPLOAD_FILE%/*}"; } 2>/dev/null; then
       echo "::warning::Could not remove the temporary SARIF upload files."
+    fi
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+      if ! FINISH_EXIT_CODE="$code" FINISH_EXIT_REASON="$reason" \
+          python3 -B "$(dirname -- "${BASH_SOURCE[0]}")/run_action.py" --summary; then
+        echo "::warning::Could not write the Vettalon job summary."
+      fi
     fi
     if [[ "$code" != 0 ]]; then
       echo "::error::Vettalon Action finished with exit code $code ($reason)."

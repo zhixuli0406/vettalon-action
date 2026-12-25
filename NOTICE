@@ -1,0 +1,23 @@
+Vettalon Action
+Copyright 2026 Dudu Technology Ltd.
+
+This repository contains the composite GitHub Action source code for
+Vettalon Action, licensed under the Apache License, Version 2.0
+(see LICENSE).
+
+Optional Third-Party Scanners Downloaded Independently at Runtime:
+When `mode: scan` runs with `install-scanners: true` (the default), the
+user's GitHub Actions runner may independently download and invoke the
+following third-party open-source tools from their respective upstream
+distributions. These tools are NOT bundled with, linked into, or
+redistributed by this repository, and each remains subject to its own
+license and terms:
+
+- Semgrep (`semgrep==1.181.0`) — GNU Lesser General Public License v2.1
+  (LGPL-2.1), https://github.com/semgrep/semgrep
+- Gitleaks (`8.30.1`) — MIT License,
+  https://github.com/gitleaks/gitleaks
+
+The Vettalon CLI binary downloaded at runtime from
+https://github.com/zhixuli0406/vettalon is licensed under the Apache
+License, Version 2.0 and includes its own LICENSE and NOTICE files.

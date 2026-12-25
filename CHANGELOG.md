@@ -6,6 +6,39 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-25
+
+### Added
+
+- Opt-in `ast-slice-mode` input (`off`, `shadow`, or `strict`, default `off`) for `mode: scan`, forwarding `--ast-slice` (`shadow`) and `--ast-slice --ast-slice-strict` (`strict`) on stable Vettalon CLI `v0.15.0+` releases after enforcing version `>= 0.15.0` (rejecting all prereleases while allowing build metadata) and `scan --help` flag checks.
+- Outputs `ast-slice-mode`, `ast-slice-diagnostics-file` (invocation-private local JSON keyed by `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, and a cryptographic `invocation_id`), `filtered-out-by-ast-slice` (uses the explicit numeric CLI summary value when present, defaults to `0` when a valid AST summary omits the field such as `vettalon` v0.15.0 shadow mode, and stays empty when AST slicing did not run or lacked a valid summary), and `upload-outcome`, plus `"ast_slice_mode"` inside `effective-policy-summary`.
+- Root `NOTICE` file distinguishing the repository's Apache-2.0 source from independently downloaded runtime scanners (`semgrep==1.181.0` LGPL-2.1 and `gitleaks 8.30.1` MIT).
+- Schema-allowlisted redacted `GITHUB_STEP_SUMMARY` table with invocation-identity verification on diagnostics readback, complete per-finding VerifiedGate `N = V + U` reconciliation, distinct `V` evidence-vs-blocking policy labels (with `static_ast_evidence` excluded from `V`), allowlisted AST slice reason codes, symlink-free escaped workspace-relative locations (including workspace-to-project symlink omission), and mandatory legal disclaimers.
+- Exit reasons `invalid-input`, `ast-slice-syntax-error`, and `ast-slice-incomplete`.
+
+### Changed
+
+- Enforce dual-layer upload prohibition on exit `2` (empty `upload-file` in Python plus YAML guard requiring `steps.run.outcome == 'success'`, `upload-sarif == 'true'`, non-empty `upload-file`, and effective exit code `0` or `1`).
+- Propagate `steps.run.outcome` and `steps.upload.outcome` into `finish` so aborted or failed run/upload steps always resolve to exit `2` without deleting local AST diagnostics.
+- Preserve existing `version: latest` default, all four modes, existing outputs, and fail-closed `org-policy` / `org-policy-pubkey` exit `2` behavior.
+
+### Security
+
+- Keep AST diagnostics invocation-private and never upload them to Code Scanning; preserve only safe numeric/enum `vettalon.ast_slice` denominator counts in `upload_projection()`.
+- Deterministically redact suspected credentials and tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`github_pat_`, `sk-`, `AKIA...`, `AIza...`, `xai-`, `Authorization:` headers, `Bearer` tokens, multiline/truncated PEM private keys, and key-value secret assignments) in uploaded SARIF message fields (`text`, `markdown`, `arguments`) and full multiline CLI failure diagnostic logs.
+- Hard-ban raw CLI stderr, source snippets, finding free-text messages, secret literals, symlinks at every path segment, non-allowlisted reason strings, and absolute runner paths from diagnostics JSON and `GITHUB_STEP_SUMMARY`.
+- Enforce strict path containment: `sarif-file` must resolve inside `GITHUB_WORKSPACE` or `RUNNER_TEMP` (rejecting `..` and escaping symlinks with `invalid-input`), and `scan` mode `path` must resolve inside `GITHUB_WORKSPACE`.
+- Harden `scripts/install-vettalon.sh` against Tar Slip by inspecting every archive member path and type before extracting only the expected `vettalon` binary member.
+- Validate `--gate` tokens in preflight (rejecting leading `-` and unknown tokens) and pass `--gate=<value>` to the CLI, validate `install-scanners` strictly as boolean (`true`/`false`), and prevent zero-finding `policy` runs from blocking in `scan` and `toolchain` modes.
+- Pin all external GitHub Actions `uses:` references to 40-character commit SHAs (allowing local `./` only for current-checkout self-tests).
+
+### Documentation
+
+- **Local Runner Execution & Visibility** ([Redacted job summary & data handling](README.md#redacted-job-summary--data-handling)): Scans run locally on your GitHub Actions runner; by default no source code, AST data, SARIF report, or job summary is sent to Dudu Technology Ltd. Optional GitHub Code Scanning uploads, `--online` lookups, or `deep` model providers are governed by their respective terms, and GitHub Actions job summaries on public repositories are publicly visible.
+- **False-Negative Trade-Off** ([Evidence-Backed Filtering](README.md#evidence-backed-filtering)): Static AST slicing and scanners may miss risks involving dynamic language features (dynamic `require`/`import`, `eval`, reflection, runtime indirection), generated code, or parser and budget limits; reducing alert noise does not guarantee zero false positives or zero false negatives.
+- **Non-Certification & Break-Glass Responsibility** ([Blocking Mode & Break-Glass Responsibility](README.md#blocking-mode--break-glass-responsibility)): Passing CI and generated reports are audit-supporting technical evidence only, not proof that code is vulnerability-free or regulatory/compliance certification; blocking enforcement and break-glass override policies remain customer-owned.
+- [Compliance & Disclaimers](README.md#compliance--disclaimers), [Public Repository Visibility](README.md#redacted-job-summary--data-handling), [How the CLI is installed](README.md#how-the-cli-is-installed), and [Third-Party Scanners & Licenses](README.md#third-party-scanners--licenses) document all-mode accuracy boundaries, ISO 27001/SOC 2/EU AI Act non-certification, Policy-as-Code ownership, `Unverified != Safe` denominator transparency, public-repo local-SARIF cautions, download integrity boundaries, and runtime scanner licenses.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added
