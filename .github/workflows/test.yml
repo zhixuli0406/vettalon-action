@@ -339,7 +339,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Create synthetic JS/TS AST fixtures
+      - name: Create synthetic JS/TS AST fixtures and CWE-78 scanner adapter
         shell: bash
         run: |
           mkdir -p ci-ast-clean ci-ast-syntax
@@ -355,6 +355,52 @@ jobs:
             return exec(userInput);
           EOF
           git add ci-ast-clean/app.ts ci-ast-syntax/broken.ts
+
+          # Vettalon v0.15.0's bundled offline Semgrep rules omit metadata.cwe,
+          # while ast_slice::inventory requires CWE-77/CWE-78/CWE-22 (skipping
+          # untagged findings as out_of_scope_cwe) and real Semgrep reports a
+          # scanner error with zero findings on broken.ts. Stage a runner-temp
+          # Semgrep adapter outside GITHUB_WORKSPACE so the real published
+          # vettalon v0.15.0 binary runs its tree-sitter AST slicer end-to-end.
+          semgrep_dir="${RUNNER_TEMP%/}/ci-ast-semgrep-bin"
+          mkdir -p "$semgrep_dir"
+          cat > "$semgrep_dir/semgrep" <<'PY'
+          #!/usr/bin/env python3
+          import json
+          from pathlib import Path
+
+          cwd = Path.cwd()
+          results = []
+          if (cwd / "app.ts").is_file():
+              results.append({
+                  "check_id": "javascript-child-process-exec",
+                  "path": "app.ts",
+                  "start": {"line": 3, "col": 10},
+                  "end": {"line": 3, "col": 25},
+                  "extra": {
+                      "message": "child_process.exec with dynamic input can lead to command injection.",
+                      "severity": "ERROR",
+                      "lines": "return exec(userInput);",
+                      "metadata": {"cwe": ["CWE-78: OS Command Injection"]},
+                  },
+              })
+          elif (cwd / "broken.ts").is_file():
+              results.append({
+                  "check_id": "javascript-child-process-exec",
+                  "path": "broken.ts",
+                  "start": {"line": 3, "col": 10},
+                  "end": {"line": 3, "col": 25},
+                  "extra": {
+                      "message": "child_process.exec with dynamic input can lead to command injection.",
+                      "severity": "ERROR",
+                      "lines": "return exec(userInput);",
+                      "metadata": {"cwe": ["CWE-78: OS Command Injection"]},
+                  },
+              })
+          print(json.dumps({"results": results, "errors": []}))
+          PY
+          chmod 0755 "$semgrep_dir/semgrep"
+          printf '%s\n' "$semgrep_dir" >> "$GITHUB_PATH"
       - name: Run AST off baseline (v0.15.0 release)
         id: ast_off
         uses: ./
@@ -364,6 +410,7 @@ jobs:
           path: ci-ast-clean
           ast-slice-mode: off
           fail-on: none
+          install-scanners: 'false'
           sarif-file: ast-off.sarif
           upload-sarif: 'FALSE'
       - name: Run AST shadow mode (v0.15.0 release)
@@ -529,6 +576,33 @@ jobs:
             return exec(userInput);
           EOF
           git add ci-ast-upload-skip/broken.ts
+
+          semgrep_dir="${RUNNER_TEMP%/}/ci-ast-upload-semgrep-bin"
+          mkdir -p "$semgrep_dir"
+          cat > "$semgrep_dir/semgrep" <<'PY'
+          #!/usr/bin/env python3
+          import json
+          from pathlib import Path
+
+          cwd = Path.cwd()
+          results = []
+          if (cwd / "broken.ts").is_file():
+              results.append({
+                  "check_id": "javascript-child-process-exec",
+                  "path": "broken.ts",
+                  "start": {"line": 3, "col": 10},
+                  "end": {"line": 3, "col": 25},
+                  "extra": {
+                      "message": "child_process.exec with dynamic input can lead to command injection.",
+                      "severity": "ERROR",
+                      "lines": "return exec(userInput);",
+                      "metadata": {"cwe": ["CWE-78: OS Command Injection"]},
+                  },
+              })
+          print(json.dumps({"results": results, "errors": []}))
+          PY
+          chmod 0755 "$semgrep_dir/semgrep"
+          printf '%s\n' "$semgrep_dir" >> "$GITHUB_PATH"
       - name: Verify strict AST exit 2 skips Code Scanning upload
         id: strict_skip
         continue-on-error: true
@@ -539,6 +613,7 @@ jobs:
           path: ci-ast-upload-skip
           ast-slice-mode: strict
           fail-on: none
+          install-scanners: 'false'
           sarif-file: strict-skip.sarif
           upload-sarif: 'TRUE'
           category: vettalon-action-ast-strict-skip

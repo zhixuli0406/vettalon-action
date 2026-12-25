@@ -961,6 +961,20 @@ def scan_verdict(path, runs, inputs, code, release):
             if sarif_ast != ast_summary or run_vettalon["ast_slice"].get("incomplete_reasons") != raw_audit_reasons:
                 conflict("Scan audit and SARIF AST slice summaries disagree.")
 
+    if (
+        inputs.ast_slice_mode == "strict"
+        and ast_summary is not None
+        and ast_summary["incomplete"] > 0
+        and code == 2
+        and not gate_incomplete
+    ):
+        return (
+            2,
+            strict_ast_exit_reason(ast_summary),
+            None if source else gate_counts,
+            ast_summary,
+            ast_locations,
+        )
     if source or gate_incomplete:
         return 2, "result-conflict", None, ast_summary, ast_locations
     if inputs.ast_slice_mode == "strict" and ast_summary is not None and ast_summary["incomplete"] > 0:

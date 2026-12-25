@@ -2646,6 +2646,203 @@ else:
             {"unknown_reason": 2},
         )
 
+    def test_ast_slice_scanner_incomplete_and_out_of_scope_cwe_contracts(self):
+        full_help = "      --ast-slice\n      --ast-slice-strict\n"
+
+        # (1) Scanner parse error with 0 findings and raw exit 0 (e.g. semgrep syntax error
+        # under --fail-on none) must fail closed as result-conflict with upload banned.
+        doc_inc0, audit_inc0 = self.ast_scan_pair(
+            findings=False, total_units=0, evaluated=0, skipped=0, incomplete=0,
+            by_finding={}, run_incomplete=True,
+        )
+        doc_inc0["runs"][0]["properties"]["vettalon.incomplete_reason"] = "units_failed"
+        audit_inc0["incomplete_reason"] = "units_failed"
+        out_inc0 = self.run_mode(
+            "scan", doc_inc0, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_inc0),
+        )
+        self.assert_conflict(out_inc0, 0)
+        diag_inc0 = json.loads(Path(out_inc0["ast-slice-diagnostics-file"]).read_text(encoding="utf-8"))
+        self.assertEqual(diag_inc0["effective_exit_code"], 2)
+        self.assertEqual(diag_inc0["exit_reason"], "result-conflict")
+
+        # (2) Simultaneous scanner incomplete (run_status=incomplete) + strict AST parse_error
+        # with CLI raw exit 2 preserves ast-slice-syntax-error, omits untrusted gate counts,
+        # and strictly forbids SARIF upload.
+        doc_both, audit_both = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=0, incomplete=1,
+            incomplete_reasons={"parse_error": 1},
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence", "status": "incomplete", "reason": "parse_error",
+            }},
+            run_incomplete=True,
+        )
+        doc_both["runs"][0]["properties"]["vettalon.incomplete_reason"] = "units_failed"
+        audit_both["incomplete_reason"] = "units_failed"
+        out_both = self.run_mode(
+            "scan", doc_both, 2,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_both),
+        )
+        self.assertEqual(out_both["exit-code"], "2")
+        self.assertEqual(out_both["effective-exit-code"], "2")
+        self.assertEqual(out_both["raw-exit-code"], "2")
+        self.assertEqual(out_both["exit-reason"], "ast-slice-syntax-error")
+        self.assertNotIn("upload-file", out_both)
+        self.assertNotIn("verification-total-active", out_both)
+        diag_both = json.loads(Path(out_both["ast-slice-diagnostics-file"]).read_text(encoding="utf-8"))
+        self.assertIsNone(diag_both["verification_gate"])
+        self.assertEqual(diag_both["exit_reason"], "ast-slice-syntax-error")
+        self.assertEqual(diag_both["ast_slice_summary"]["incomplete_reasons"], {"parse_error": 1})
+
+        # Same payload with raw exit 4 (AI unavailable) keeps result-conflict precedence,
+        # and raw exit 0 contradiction still fails closed with result-conflict and no SARIF.
+        out_ai4 = self.run_mode(
+            "scan", doc_both, 4,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_both),
+        )
+        self.assertEqual(out_ai4["exit-code"], "2")
+        self.assertEqual(out_ai4["exit-reason"], "result-conflict")
+        self.assertNotIn("upload-file", out_ai4)
+        out_bad0 = self.run_mode(
+            "scan", doc_both, 0,
+            INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="true",
+            STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_both),
+        )
+        self.assert_conflict(out_bad0, 0)
+
+        # (2b) Strict AST parse_error + raw exit 2 + verification_gate incomplete MUST still
+        # resolve to result-conflict (never ast-slice-syntax-error), clear verification counts,
+        # and forbid SARIF upload — exercising the `not gate_incomplete` guard directly.
+        for run_inc in (False, True):
+            with self.subTest(case="strict-parse-error-with-gate-incomplete", run_incomplete=run_inc):
+                doc_gi, audit_gi = self.ast_scan_pair(
+                    findings=True, total_units=1, evaluated=0, incomplete=1,
+                    incomplete_reasons={"parse_error": 1},
+                    by_finding={"semgrep-fixture-1": {
+                        "evidence_kind": "static_ast_evidence", "status": "incomplete", "reason": "parse_error",
+                    }},
+                    run_incomplete=run_inc,
+                )
+                doc_gi["runs"][0]["properties"]["vettalon"]["verification_gate"].update({
+                    "gate_verdict": "incomplete",
+                    "incomplete_reasons": ["receipt:missing"],
+                })
+                if run_inc:
+                    doc_gi["runs"][0]["properties"]["vettalon.incomplete_reason"] = "units_failed"
+                    audit_gi["incomplete_reason"] = "units_failed"
+                out_gi = self.run_mode(
+                    "scan", doc_gi, 2,
+                    INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE="strict", INPUT_UPLOAD_SARIF="TRUE",
+                    STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_gi),
+                )
+                self.assertEqual(out_gi["exit-code"], "2")
+                self.assertEqual(out_gi["effective-exit-code"], "2")
+                self.assertEqual(out_gi["raw-exit-code"], "2")
+                self.assertEqual(out_gi["exit-reason"], "result-conflict")
+                self.assertEqual(out_gi["verification-evidence-basis"], "unavailable")
+                for count_key in (
+                    "verification-total-active",
+                    "verification-verified-backed",
+                    "verification-unverified-denominator",
+                    "verification-maintainer-confirmed",
+                    "verification-rejected-receipts",
+                ):
+                    self.assertNotIn(count_key, out_gi)
+                self.assertNotIn("upload-file", out_gi)
+                self.assertFalse(list(self.root.glob("vettalon-upload-*")))
+                diag_gi = json.loads(Path(out_gi["ast-slice-diagnostics-file"]).read_text(encoding="utf-8"))
+                self.assertEqual(diag_gi["effective_exit_code"], 2)
+                self.assertEqual(diag_gi["exit_reason"], "result-conflict")
+                self.assertIsNone(diag_gi["verification_gate"])
+                self.assertEqual(diag_gi["ast_slice_summary"]["incomplete_reasons"], {"parse_error": 1})
+                fin_gi = self.run_action(
+                    "--finish", RUN_CODE="2", RUN_REASON="result-conflict", RUN_OUTCOME="success",
+                    UPLOAD_OUTCOME="skipped",
+                )
+                self.assertEqual(fin_gi.returncode, 2)
+                self.assertEqual(self.get_outputs(), {"exit-code": "2", "exit-reason": "result-conflict"})
+
+        # (3) Findings without CWE-77/78/22 metadata (vettalon bundled quick rules) report
+        # skipped=1 (out_of_scope_cwe), pass in shadow/strict, and preserve N=1/V=0/U=1.
+        doc_skip, audit_skip = self.ast_scan_pair(
+            findings=True, total_units=1, evaluated=0, skipped=1, incomplete=0,
+            by_finding={"semgrep-fixture-1": {
+                "evidence_kind": "static_ast_evidence", "status": "skipped", "reason": "out_of_scope_cwe",
+            }},
+        )
+        for ast_mode in ("shadow", "strict"):
+            with self.subTest(ast_mode=ast_mode):
+                out_skip = self.run_mode(
+                    "scan", doc_skip, 0,
+                    INPUT_FAIL_ON="none", INPUT_AST_SLICE_MODE=ast_mode, INPUT_UPLOAD_SARIF="true",
+                    STUB_VERSION="vettalon 0.15.0", STUB_HELP=full_help, STUB_AUDIT=json.dumps(audit_skip),
+                )
+                self.assertEqual(out_skip["exit-code"], "0")
+                self.assertEqual(out_skip["verification-total-active"], "1")
+                self.assertEqual(out_skip["verification-verified-backed"], "0")
+                self.assertEqual(out_skip["verification-unverified-denominator"], "1")
+                proj_skip = json.loads(Path(out_skip["upload-file"]).read_text(encoding="utf-8"))["runs"][0]
+                self.assertEqual(
+                    proj_skip["properties"]["vettalon"]["ast_slice"],
+                    {
+                        "total_units": 1, "evaluated": 0, "skipped": 1, "incomplete": 0,
+                        "filtered_out_by_ast_slice": 0, "incomplete_reasons": {},
+                    },
+                )
+
+        # (4) Second-Time Rule structural YAML guard: verify each job (ast-slice-v015 and
+        # trusted-upload) stages its own RUNNER_TEMP/GITHUB_PATH CWE-78 Semgrep adapter and
+        # sets install-scanners: false on all 5 AST-matrix / strict-upload-skip action steps.
+        workflow_path = ROOT / ".github" / "workflows" / "test.yml"
+        try:
+            import yaml  # type: ignore[import-not-found]
+            workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        except ImportError:
+            ruby = which("ruby")
+            self.assertIsNotNone(ruby, "YAML parser (PyYAML or ruby) required for workflow validation")
+            parsed = subprocess.run(
+                [ruby, "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0))))",
+                 str(workflow_path)],
+                capture_output=True, text=True, check=True,
+            )
+            workflow = json.loads(parsed.stdout)
+
+        jobs = workflow["jobs"]
+        ast_job_steps = jobs["ast-slice-v015"]["steps"]
+        ast_setup = [
+            step for step in ast_job_steps
+            if step.get("shell") == "bash" and "ci-ast-semgrep-bin" in step.get("run", "")
+        ]
+        self.assertEqual(len(ast_setup), 1, "ast-slice-v015 must stage ci-ast-semgrep-bin adapter")
+        for token in ("RUNNER_TEMP", "GITHUB_PATH", "CWE-78: OS Command Injection"):
+            self.assertIn(token, ast_setup[0]["run"])
+
+        ast_steps_by_id = {step["id"]: step for step in ast_job_steps if "id" in step}
+        for step_id in ("ast_off", "ast_shadow", "ast_strict_clean", "ast_strict_syntax"):
+            step = ast_steps_by_id[step_id]
+            self.assertEqual(step.get("uses"), "./")
+            self.assertIn("install-scanners", step.get("with", {}))
+            self.assertEqual(str(step["with"]["install-scanners"]).lower(), "false")
+
+        trusted_steps = jobs["trusted-upload"]["steps"]
+        trusted_setup = [
+            step for step in trusted_steps
+            if step.get("shell") == "bash" and "ci-ast-upload-semgrep-bin" in step.get("run", "")
+        ]
+        self.assertEqual(len(trusted_setup), 1, "trusted-upload must stage ci-ast-upload-semgrep-bin adapter")
+        for token in ("RUNNER_TEMP", "GITHUB_PATH", "CWE-78: OS Command Injection"):
+            self.assertIn(token, trusted_setup[0]["run"])
+
+        trusted_by_id = {step["id"]: step for step in trusted_steps if "id" in step}
+        strict_skip = trusted_by_id["strict_skip"]
+        self.assertEqual(strict_skip.get("uses"), "./")
+        self.assertEqual(strict_skip["with"].get("ast-slice-mode"), "strict")
+        self.assertIn("install-scanners", strict_skip.get("with", {}))
+        self.assertEqual(str(strict_skip["with"]["install-scanners"]).lower(), "false")
+
 
 if __name__ == "__main__":
     unittest.main()
