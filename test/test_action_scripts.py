@@ -2168,10 +2168,14 @@ else:
                 res = self.run_action("--preflight", INPUT_MODE="scan", INPUT_INSTALL_SCANNERS=good_bool)
                 self.assertEqual(res.returncode, 0, res.stderr)
 
-        # M-04: README examples pinned to v1.2.0 SHA (no stale v1.1.0 SHA).
+        # M-04 / Legal Wave H: README examples pinned to v1.3.0 SHA (no stale v1.1.0/v1.2.0 SHA or placeholder).
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertNotIn("dea1fe4513501291bf5b511ce937c09a1abc9e0b", readme)
-        self.assertIn("20a54ba4fe2d2af492fef501d7302566194159fa # v1.2.0", readme)
+        self.assertNotIn("20a54ba4fe2d2af492fef501d7302566194159fa", readme)
+        self.assertNotIn("<v1.3.0-commit-sha>", readme)
+        self.assertIn("9991193c0c88e2df47fee5d594795c824dd95f1d # v1.3.0", readme)
+        self.assertIn("#redacted-job-summary--data-handling", readme)
+        self.assertIn("[LICENSE](LICENSE) Sections 7–8", readme)
 
     def test_scan_custom_gate_zero_findings_and_verified_only_end_to_end(self):
         # R3-M1: 0 findings + configured custom gate claiming failed=true + raw 1 must fail closed (result-conflict).

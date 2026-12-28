@@ -48,10 +48,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: zhixuli0406/vettalon-action@20a54ba4fe2d2af492fef501d7302566194159fa # v1.2.0
+      - uses: zhixuli0406/vettalon-action@9991193c0c88e2df47fee5d594795c824dd95f1d # v1.3.0
 ```
 
-This workflow pins both actions to full commit SHAs. For the v1.3.0 inputs below, pin the Vettalon Action step to the full commit SHA of the v1.3.0 release and select the CLI release independently with `version`.
+This workflow pins both actions to full commit SHAs (the v1.3.0 release of Vettalon Action) and lets you select the CLI release independently with `version`.
 
 Findings appear under **Security → Code scanning**. The job fails when a finding is `high` or above; change that with `fail-on`.
 
@@ -63,6 +63,7 @@ Requirements and limits:
 - Pull requests from forks get a read-only token, so the upload step fails there. Set `upload-sarif: 'false'` for fork PRs.
 - semgrep follows its default ignore rules: it scans only files tracked by git and skips some folders, including `test/` and `tests/`, unless your repository has its own `.semgrepignore`.
 - gitleaks scans git history in a checkout. `actions/checkout` fetches one commit by default; set `fetch-depth: 0` to scan the full history.
+- `ast-slice-mode` and rich job summary workflows involving private findings are intended for private repositories; on public repositories, GitHub Actions job summaries and workflow artifacts are publicly visible—see [Redacted job summary & data handling](#redacted-job-summary--data-handling).
 
 ## Opt-in static JS/TS AST evidence
 
@@ -72,7 +73,7 @@ Use `ast-slice-mode` in `scan` mode with Vettalon CLI **v0.15.0+** to attach bou
 - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     persist-credentials: false
-- uses: zhixuli0406/vettalon-action@<v1.3.0-commit-sha> # v1.3.0
+- uses: zhixuli0406/vettalon-action@9991193c0c88e2df47fee5d594795c824dd95f1d # v1.3.0
   with:
     mode: scan
     version: v0.15.0
@@ -100,7 +101,7 @@ Use Vettalon CLI **v0.10.0+** to check AI agent settings, hooks, tasks, and inst
 - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     persist-credentials: false
-- uses: zhixuli0406/vettalon-action@20a54ba4fe2d2af492fef501d7302566194159fa # v1.2.0
+- uses: zhixuli0406/vettalon-action@9991193c0c88e2df47fee5d594795c824dd95f1d # v1.3.0
   with:
     mode: toolchain
     fail-on: high
@@ -248,7 +249,7 @@ Mode-specific thresholds override `[defaults]`. Use `fail_on` for scan, toolchai
 Fail only on critical findings, and on more than five medium ones:
 
 ```yaml
-      - uses: zhixuli0406/vettalon-action@20a54ba4fe2d2af492fef501d7302566194159fa # v1.2.0
+      - uses: zhixuli0406/vettalon-action@9991193c0c88e2df47fee5d594795c824dd95f1d # v1.3.0
         with:
           fail-on: none
           gates: |
@@ -269,6 +270,8 @@ With `deep`, fail only when a high finding was upheld by a second model family o
 2. **Non-Certification & No Legal Advice:** Passing CI, SARIF reports, job summaries, and verification outputs constitute audit-supporting technical evidence only. They do **not** prove software is vulnerability-free, do **not** constitute legal advice, and do **not** confer ISO 27001, SOC 2, EU AI Act, or other regulatory or compliance certification or third-party attestation.
 3. **Policy-as-Code Responsibility:** Repository maintainers and operators are solely responsible for authoring, reviewing, and maintaining custom `vettalon.policy.toml` rules, `--gate` expressions, allowlists, suppressions, `.semgrepignore` rules, and break-glass overrides.
 4. **AST-Slice Trade-Off & `Unverified != Safe` Denominator Transparency:** Dynamic language features (dynamic `require`/`import`, `eval`, reflection, runtime indirection), generated code, and parser/resource limits can cause incomplete slices or missed risks. `strict` mode fails closed on incomplete slices rather than silently passing. Findings in `verification-unverified-denominator` (`U`) are **not** safe and still require triage; inspect `filtered-out-by-ast-slice` alongside `verification-unverified-denominator` to maintain full denominator visibility.
+
+This action is provided on an "AS IS" basis without warranties or conditions of any kind, subject to the Disclaimer of Warranty and Limitation of Liability in Apache-2.0 [LICENSE](LICENSE) Sections 7–8.
 
 ## Blocking Mode & Break-Glass Responsibility
 
@@ -316,7 +319,7 @@ Write the config to `runner.temp` (outside the scanned repository) and pass keys
           api_key_env = "OPENROUTER_API_KEY"
           roles = ["verifier"]
           EOF
-      - uses: zhixuli0406/vettalon-action@20a54ba4fe2d2af492fef501d7302566194159fa # v1.2.0
+      - uses: zhixuli0406/vettalon-action@9991193c0c88e2df47fee5d594795c824dd95f1d # v1.3.0
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}

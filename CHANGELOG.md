@@ -6,6 +6,14 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-29
+
+### Documentation
+
+- Pin all `README.md` workflow examples to the `v1.3.0` commit SHA (`9991193c0c88e2df47fee5d594795c824dd95f1d`).
+- Clarify that `ast-slice-mode` and rich job summary workflows involving private findings are intended for private repositories, linking directly to [Redacted job summary & data handling](README.md#redacted-job-summary--data-handling).
+- Add an explicit Apache-2.0 `LICENSE` Sections 7–8 ("AS IS" disclaimer of warranty and limitation of liability) reference under [Compliance & Disclaimers](README.md#compliance--disclaimers).
+
 ## [1.3.0] - 2026-12-25
 
 ### Added
